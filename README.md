@@ -1,43 +1,29 @@
-# ImageCaption — Element-Wise Pixel-Space Conv-VAE
+# ImageCaption — `3×378×500` Element-Wise Conv-VAE + HuggingFace BERT
 
-An experimental **PyTorch** image captioning architecture built around a pure image-to-image **Convolutional Variational Autoencoder (Conv-VAE)** using **literal element-wise image + text-embedding addition and subtraction**.
+An experimental **PyTorch** image captioning architecture that encodes all **5 captions** of each image using **HuggingFace `bert-base-uncased`**, repeats the **`5 × 768`** embedding tensor **`100` times** across a **`3 × 378 × 500`** image tensor, adds it **element-wise** onto the target image, and trains a **Convolutional VAE** whose input is **only the normal image**.
 
-> **Core Idea:**
-> - **Training:** Input **ONLY** the raw image $X \in [-1, 1]^{3 \times H \times W}$. Map the caption's text embedding $e_{\text{txt}} \in \mathbb{R}^{3 G^2}$ losslessly into an image-shaped tensor $E_{\text{img}} \in \mathbb{R}^{3 \times H \times W}$ and train the Conv-VAE to output the **element-wise sum**:
->   $$Y_{\text{target}} = X + \alpha \cdot E_{\text{img}}$$
-> - **Inference:** Input **ONLY** the raw image $X$, generate $\hat{Y} = \text{ConvVAE}(X)$, **subtract the input image element-wise**:
->   $$\hat{E}_{\text{img}} = \frac{\hat{Y} - X}{\alpha}$$
->   invert $\hat{E}_{\text{img}}$ back to $\hat{e}_{\text{txt}}$, and decode the caption text!
+At test time, we enter **only the normal image**, subtract it element-wise from the output, average the **100 repeats** back to **`5 × 768`**, and decode all 5 captions back into text!
 
 ---
 
-## Architecture & Exact Invertible Mapping
+## Exact Dimensions & Math
 
 ```text
-STAGE 1 — Text Autoencoder (learns a smooth, decodable 768-d caption embedding)
-  Caption tokens ──► BiGRU TextEncoder ──► e_txt (768-d = 3×16×16, unit-norm) ──► GRU TextDecoder ──► Caption
+Normal Input Image X       :  [3, 378, 500]  =  567,000 values   (scaled to [-1, 1])
+5 Captions -> HF BERT      :  [5, 768]       =    3,840 values   (unit-norm per caption)
+Repeat 100 Times           :  100 × 3,840    =  384,000 values   (<= 567,000; rest padded with 0)
+Text Image Map E_img       :  [3, 378, 500]  =  567,000 values   (all 3 channels!)
 
-STAGE 2 — Element-Wise Pixel-Space Conv-VAE
-  Exact Invertible Mapping (zero learned parameters, roundtrip error ~1e-7):
-    embed_to_image(e_txt):  reshape (3, G, G) ──► block-tile to (3, H, W)   [default: 16×16 → 64×64]
-    image_to_embed(E_img):  avg-pool blocks   ──► flatten (3×G×G)
+TRAINING (input = ONLY normal image X):
+  Y_target = X + α · E_img           (literal element-wise addition across 3 channels)
+  Ŷ        = ConvVAE(X)              (outputs [3, 378, 500])
 
-  Training (input = ONLY image X):
-    X (3×H×W) ──► Conv2d Encoder ──► (μ, log σ²) ──► z ──► Upsample+Conv Decoder ──► Ŷ (3×H×W)
-    Target (element-wise):  Y_target = X + α · E_img
-    Loss = pixel MSE(Ŷ, Y_target) + cosine(unmap((Ŷ - X)/α), e_txt) + β·KL + caption CE
-
-  Inference (input = ONLY image X):
-    X ──► ConvVAE(X) ──► Ŷ ──► Ê = (Ŷ - X) / α ──► ê_txt = image_to_embed(Ê) ──► TextDecoder ──► Caption
+TESTING / REVERSE PROCESS (input = ONLY normal image X):
+  1. Ŷ          = ConvVAE(X)
+  2. Ê          = (Ŷ - X) / α        (literal element-wise subtraction)
+  3. ê_bert     = mean(100 repeats)  -> [5, 768]   (100x repeat averaging gives 10x noise reduction!)
+  4. captions   = BertTextDecoder(ê_bert[0..4])    -> 5 captions
 ```
-
-### Key Features
-- **True Image-to-Image Conv-VAE:** Only the image tensor `X` ever enters the network — in both training and inference.
-- **Literal Element-Wise Sum & Subtraction:** Exact invertible block-tiling / average-pooling maps any `768`-dim text embedding to `(3, H, W)` and back with `~1e-7` max roundtrip error.
-- **Visual Decomposition Output:** Automatically saves `pixel_decomposition.png` showing `Input X`, `Target E_img`, `Target X + α·E_img`, `Conv-VAE Output Ŷ`, and `Subtracted Residual (Ŷ - X)/α` side-by-side!
-- **Artifact-Free Upsampling:** Uses `nearest Upsample + Conv2d` instead of raw transposed convolutions to prevent checkerboard artifacts in the subtracted residual.
-- **Optional U-Net Skips (`--use-skip`):** Disabled by default (`false`) so the model is a pure bottleneck Conv-VAE; enable to test residual skip connections.
-- **Kaggle Auto-Detection:** Auto-finds Flickr8k in `/kaggle/input` (`captions.txt` or `Flickr8k.token.txt`), downloads via `kagglehub` if missing on Kaggle, or falls back to the built-in synthetic `demo` dataset offline.
 
 ---
 
@@ -46,18 +32,19 @@ STAGE 2 — Element-Wise Pixel-Space Conv-VAE
 ```text
 ImageCaption/
 ├── configs/
-│   └── default.yaml       # Image size, grid size, alpha, Conv-VAE & training settings
+│   └── default.yaml        # 3x378x500 image size, BERT model, 100x repeats, alpha, AMP
 ├── src/
-│   ├── config.py          # Typed YAML config loader
-│   ├── dataset.py         # Flickr8k loader, compact uint8 image cache, demo generator
-│   ├── models.py          # TextAutoencoder & PixelResidualCaptionVAE (pure Conv-VAE)
-│   ├── tokenizer.py       # Word tokenizer with vocab save/load
-│   ├── train.py           # Two-stage training + roundtrip check + BLEU evaluation
-│   ├── infer.py           # Single-image inference + pixel decomposition & prediction grids
-│   └── utils.py           # Seed, device, smoothed BLEU, Matplotlib visualizations
-├── kaggle_run.py          # One-cell Kaggle clone/pull & run helper
+│   ├── bert_encoder.py     # Direct HuggingFace BERT extractor + compact fp16 caching
+│   ├── config.py           # Typed YAML config loader + capacity check
+│   ├── dataset.py          # Flickr8k loader (5 caps/image), lazy 3x378x500 images, demo fallback
+│   ├── models.py           # BertTextDecoder & FullResAdditiveConvVAE
+│   ├── tokenizer.py        # Word tokenizer with JSON save/load
+│   ├── train.py            # Two-stage training + 100x roundtrip check + BLEU evaluation
+│   ├── infer.py            # Reverse-process inference (5 captions) + visual decomposition
+│   └── utils.py            # Seed, device, smoothed BLEU, plots
+├── kaggle_run.py           # One-cell Kaggle clone/pull & run helper
 ├── requirements.txt
-├── LICENSE
+├── LICENSE                 # MIT License
 ├── .gitignore
 └── README.md
 ```
@@ -67,7 +54,7 @@ ImageCaption/
 ## Quick Start on Kaggle (One Cell)
 
 1. Open a new Kaggle Notebook with **GPU** enabled (`Settings → Accelerator → GPU T4 x2` or `P100`).
-2. *(Recommended)* Attach the **Flickr8k** dataset (`adityajn105/flickr8k`) via **Add Input**.
+2. *(Recommended)* Attach **Flickr8k** (`adityajn105/flickr8k`) via **Add Input**.
 3. Paste and run this **single cell**:
 
 ```python
@@ -82,7 +69,14 @@ else:
     subprocess.run(["git", "-C", repo_dir, "pull", "--ff-only"], check=True)
 
 subprocess.run(
-    [sys.executable, "kaggle_run.py", "--skip-pull", "--dataset", "auto", "--image-size", "64", "--grid-size", "16"],
+    [
+        sys.executable, "kaggle_run.py",
+        "--skip-pull",
+        "--dataset", "auto",
+        "--image-height", "378",
+        "--image-width", "500",
+        "--repeats", "100",
+    ],
     cwd=repo_dir,
     check=True,
 )
@@ -94,6 +88,8 @@ for plot in ("training_curves.png", "pixel_decomposition.png", "sample_predictio
         display(Image(filename=path))
 ```
 
+*(Add `"--use-skip"` to test U-Net skip connections inside the Conv-VAE.)*
+
 ---
 
 ## Local Usage
@@ -101,29 +97,26 @@ for plot in ("training_curves.png", "pixel_decomposition.png", "sample_predictio
 ```bash
 pip install -r requirements.txt
 
-# Fast offline smoke test (built-in synthetic shape dataset)
-python src/train.py --dataset demo --text-epochs 5 --vae-epochs 10 --max-samples 80
+# Train on Flickr8k (3x378x500, HuggingFace bert-base-uncased, 5x768 repeated 100x)
+python src/train.py --dataset flickr8k --data-dir /path/to/flickr8k
 
-# Train on Flickr8k
-python src/train.py --dataset flickr8k --data-dir /path/to/flickr8k --image-size 64 --grid-size 16 --alpha 1.0
+# Fast smoke test using built-in synthetic demo dataset
+python src/train.py --dataset demo --text-epochs 4 --vae-epochs 4 --max-samples 32 --batch-size 8
 
-# Optional: compare with U-Net skip connections inside the Conv-VAE
-python src/train.py --dataset flickr8k --data-dir /path/to/flickr8k --use-skip
-
-# Caption a single image
-python src/infer.py --image path/to/photo.jpg --num-diverse 3
+# Reverse-process inference on a single image
+python src/infer.py --image path/to/photo.jpg
 ```
 
 ---
 
-## Outputs Generated
+## Generated Outputs
 
-- `pixel_residual_vae.pt` — Trained weights + caption retrieval bank
-- `tokenizer.json` — Vocabulary learned on the training split only
-- `metrics.json` — Roundtrip error, pixel MSE, residual MSE, `cos(Ŷ, X+αE)`, `cos(ê, e_gt)`, `BLEU-1`, `BLEU-4`
-- `training_curves.png` — Stage 1 & Stage 2 loss curves, recovery cosine, and BLEU
-- `pixel_decomposition.png` — Side-by-side panels: `X`, `E_img`, `X + α·E_img`, `Ŷ`, and `(Ŷ - X)/α`
-- `sample_predictions.png` & `sample_predictions.json` — Held-out test captions & nearest-neighbor checks
+- `bert_pixel_vae.pt` — Trained Conv-VAE, BERT→Text decoder, and retrieval bank
+- `tokenizer.json` — Vocabulary learned on training captions only
+- `metrics.json` — 100× roundtrip error, pixel MSE, residual MSE, `cos(Ŷ, X+αE)`, `cos(ê, e_bert)`, `BLEU-1`, `BLEU-4`
+- `training_curves.png` — Loss curves, BERT recovery cosine, and BLEU
+- `pixel_decomposition.png` — Side-by-side panels: `X`, `E_img`, `X + α·E_img`, `Ŷ`, `(Ŷ - X)/α`
+- `sample_predictions.png` & `sample_predictions.json` — Held-out test captions (all 5 decoded slots)
 
 ---
 

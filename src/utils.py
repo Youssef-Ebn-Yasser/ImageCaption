@@ -127,7 +127,7 @@ def plot_training_curves(
         ax.plot(epochs, text_ae_history["train_loss"], label="Train CE Loss", lw=2)
         if text_ae_history.get("val_loss"):
             ax.plot(epochs, text_ae_history["val_loss"], label="Val CE Loss", lw=2, linestyle="--")
-    ax.set_title("Stage 1: Text Autoencoder Loss")
+    ax.set_title("Stage 1: BERT -> Text Decoder Loss")
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Cross-Entropy Loss")
     ax.grid(True, alpha=0.3)
@@ -142,7 +142,7 @@ def plot_training_curves(
         ax.plot(epochs, vae_history["train_kl"], label="Train KL (scaled)", lw=1.5, linestyle=":")
         if vae_history.get("val_recon"):
             ax.plot(epochs, vae_history["val_recon"], label="Val Pixel MSE (X+αE)", lw=1.8, linestyle="--")
-    ax.set_title("Stage 2: Conv-VAE Losses")
+    ax.set_title("Stage 2: 3x378x500 Conv-VAE Losses")
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Loss")
     ax.grid(True, alpha=0.3)
@@ -155,7 +155,7 @@ def plot_training_curves(
         ax.plot(
             epochs,
             vae_history["val_txt_cosine"],
-            label="cos(unmap((Ŷ - X)/α), e_txt)",
+            label="cos(avg100((Ŷ - X)/α), e_bert)",
             lw=2,
             color="#2a9d8f",
         )
@@ -167,7 +167,7 @@ def plot_training_curves(
             color="#e76f51",
             linestyle="--",
         )
-    ax.set_title("Embedding Recovery (After Pixel Subtraction)")
+    ax.set_title("BERT Embedding Recovery (After Subtracting X & Averaging 100x)")
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Cosine Similarity")
     ax.set_ylim(-0.2, 1.05)

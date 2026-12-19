@@ -17,33 +17,38 @@ class DatasetConfig:
     val_ratio: float = 0.1
     test_ratio: float = 0.1
     max_samples: int = 0
-    demo_num_images: int = 160
-    image_size: int = 64
+    demo_num_images: int = 80
+    image_height: int = 378
+    image_width: int = 500
+    num_captions: int = 5
     min_word_freq: int = 2
     max_caption_len: int = 30
     cache_dir: str = "outputs/cache"
 
 
 @dataclass
+class TextEncoderConfig:
+    model_name: str = "bert-base-uncased"
+    embed_dim: int = 768
+    repeat_count: int = 100
+    batch_size: int = 128
+    max_length: int = 48
+
+
+@dataclass
 class ModelConfig:
-    grid_size: int = 16
     embed_scale: float = 0.5
     residual_alpha: float = 1.0
     latent_dim: int = 512
-    base_channels: int = 64
+    base_channels: int = 32
     word_embed_dim: int = 256
     text_hidden_dim: int = 512
     use_skip_connection: bool = False
     dropout: float = 0.2
-    text_token_dropout: float = 0.1
-
-    @property
-    def embed_dim(self) -> int:
-        return 3 * self.grid_size * self.grid_size
 
 
 @dataclass
-class TextAEConfig:
+class TextDecoderConfig:
     epochs: int = 20
     batch_size: int = 128
     lr: float = 1.5e-3
@@ -52,17 +57,15 @@ class TextAEConfig:
 
 @dataclass
 class VAEConfig:
-    epochs: int = 40
-    batch_size: int = 64
+    epochs: int = 25
+    batch_size: int = 16
     lr: float = 5.0e-4
     weight_decay: float = 1.0e-4
     recon_weight: float = 10.0
     cosine_weight: float = 5.0
     kl_weight: float = 0.0002
-    kl_warmup_epochs: int = 10
-    caption_ce_weight: float = 0.5
-    finetune_text_decoder: bool = True
-    text_decoder_lr_scale: float = 0.2
+    kl_warmup_epochs: int = 8
+    use_amp: bool = True
 
 
 @dataclass
@@ -71,26 +74,24 @@ class RuntimeConfig:
     num_workers: int = 2
     device: str = "auto"
     output_dir: str = "outputs"
-    num_vis_samples: int = 8
-    num_diverse_samples: int = 3
-    sample_temperature: float = 0.8
+    num_vis_samples: int = 6
 
 
 @dataclass
 class ProjectConfig:
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
+    text_encoder: TextEncoderConfig = field(default_factory=TextEncoderConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
-    text_ae: TextAEConfig = field(default_factory=TextAEConfig)
+    text_decoder: TextDecoderConfig = field(default_factory=TextDecoderConfig)
     vae: VAEConfig = field(default_factory=VAEConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
 
     def to_dict(self) -> Dict[str, Any]:
-        model_dict = vars(self.model).copy()
-        model_dict["embed_dim"] = self.model.embed_dim
         return {
             "dataset": vars(self.dataset),
-            "model": model_dict,
-            "text_ae": vars(self.text_ae),
+            "text_encoder": vars(self.text_encoder),
+            "model": vars(self.model),
+            "text_decoder": vars(self.text_decoder),
             "vae": vars(self.vae),
             "runtime": vars(self.runtime),
         }
@@ -119,8 +120,9 @@ def load_config(path: str | Path | None = None) -> ProjectConfig:
 
     section_map = {
         "dataset": cfg.dataset,
+        "text_encoder": cfg.text_encoder,
         "model": cfg.model,
-        "text_ae": cfg.text_ae,
+        "text_decoder": cfg.text_decoder,
         "vae": cfg.vae,
         "runtime": cfg.runtime,
     }
@@ -128,15 +130,12 @@ def load_config(path: str | Path | None = None) -> ProjectConfig:
         if section_name in raw and isinstance(raw[section_name], dict):
             _update_dataclass(section_obj, raw[section_name])
 
-    if cfg.dataset.image_size % cfg.model.grid_size != 0:
+    total_pixels = 3 * cfg.dataset.image_height * cfg.dataset.image_width
+    packed_len = cfg.dataset.num_captions * cfg.text_encoder.embed_dim * cfg.text_encoder.repeat_count
+    if packed_len > total_pixels:
         raise ValueError(
-            f"dataset.image_size ({cfg.dataset.image_size}) must be divisible by "
-            f"model.grid_size ({cfg.model.grid_size})"
+            f"Packed embedding size ({cfg.dataset.num_captions} * {cfg.text_encoder.embed_dim} * "
+            f"{cfg.text_encoder.repeat_count} = {packed_len}) exceeds 3 * {cfg.dataset.image_height} * "
+            f"{cfg.dataset.image_width} = {total_pixels} elements!"
         )
-    if cfg.dataset.image_size % 16 != 0:
-        raise ValueError(
-            f"dataset.image_size ({cfg.dataset.image_size}) must be divisible by 16 "
-            "for the 4-stage Conv-VAE encoder/decoder."
-        )
-
     return cfg

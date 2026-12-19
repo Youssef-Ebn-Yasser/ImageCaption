@@ -1,4 +1,4 @@
-"""One-cell Kaggle runner: clone/pull the GitHub repo and run pixel-space Conv-VAE training."""
+"""One-cell Kaggle runner: clone/pull the repo and train the 3x378x500 BERT Conv-VAE."""
 
 from __future__ import annotations
 
@@ -32,15 +32,17 @@ def ensure_repo(repo_url: str, target_dir: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Pull repo and run Element-Wise Pixel-Space Conv-VAE on Kaggle"
+        description="Pull repo and run 3x378x500 Conv-VAE + HuggingFace BERT on Kaggle"
     )
     parser.add_argument("--dataset", type=str, default="auto", choices=["auto", "flickr8k", "demo"])
-    parser.add_argument("--image-size", type=int, default=64)
-    parser.add_argument("--grid-size", type=int, default=16)
+    parser.add_argument("--bert-model", type=str, default="bert-base-uncased")
+    parser.add_argument("--image-height", type=int, default=378)
+    parser.add_argument("--image-width", type=int, default=500)
+    parser.add_argument("--repeats", type=int, default=100)
     parser.add_argument("--alpha", type=float, default=1.0)
     parser.add_argument("--text-epochs", type=int, default=20)
-    parser.add_argument("--vae-epochs", type=int, default=40)
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--vae-epochs", type=int, default=25)
+    parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--max-samples", type=int, default=0)
     parser.add_argument("--use-skip", action="store_true")
     parser.add_argument("--skip-pull", action="store_true")
@@ -50,6 +52,7 @@ def main() -> None:
     os.chdir(work_dir)
 
     try:
+        import transformers  # noqa: F401
         import yaml  # noqa: F401
         import kagglehub  # noqa: F401
     except ImportError:
@@ -60,8 +63,10 @@ def main() -> None:
         "src/train.py",
         "--config", "configs/default.yaml",
         "--dataset", args.dataset,
-        "--image-size", str(args.image_size),
-        "--grid-size", str(args.grid_size),
+        "--bert-model", args.bert_model,
+        "--image-height", str(args.image_height),
+        "--image-width", str(args.image_width),
+        "--repeats", str(args.repeats),
         "--alpha", str(args.alpha),
         "--text-epochs", str(args.text_epochs),
         "--vae-epochs", str(args.vae_epochs),
