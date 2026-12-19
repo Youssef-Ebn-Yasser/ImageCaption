@@ -670,7 +670,7 @@ def main() -> None:
         bert_embs = raw_bert_embs
         bert_mean = torch.zeros(cfg.text_encoder.embed_dim)
 
-    # Step 2: Train upgraded BERT -> Text Decoder + Oracle BERT ceiling (with beam search)
+    # Step 2: Train upgraded BERT -> Text Decoder (auto-cached so Stage 2 reruns skip it!)
     decoder = BertTextDecoder(
         vocab_size=tokenizer.vocab_size,
         embed_dim=cfg.text_encoder.embed_dim,
@@ -680,20 +680,54 @@ def main() -> None:
         pad_id=tokenizer.pad_id,
         dropout=cfg.model.dropout,
     )
-    dec_train_loader = DataLoader(
-        BertCaptionDataset(train_items, bert_embs, tokenizer),
-        batch_size=cfg.text_decoder.batch_size,
-        shuffle=True,
+    import hashlib
+
+    dec_key = (
+        f"{resolved_dataset}|{tokenizer.vocab_size}|{cfg.text_encoder.model_name}|"
+        f"{cfg.text_encoder.center_embeddings}|{cfg.model.word_embed_dim}|"
+        f"{cfg.model.text_hidden_dim}|{cfg.model.text_num_layers}|"
+        f"{cfg.text_decoder.epochs}|{cfg.text_decoder.label_smoothing}|{cfg.runtime.seed}"
     )
-    dec_val_loader = DataLoader(
-        BertCaptionDataset(val_items, bert_embs, tokenizer),
-        batch_size=cfg.text_decoder.batch_size,
-        shuffle=False,
-    )
-    dec_history = train_text_decoder(decoder, dec_train_loader, dec_val_loader, tokenizer, cfg, device)
-    oracle_metrics = evaluate_oracle_bert(
-        decoder, val_items, bert_embs, tokenizer, device, beam_size=cfg.runtime.beam_size
-    )
+    dec_hash = hashlib.md5(dec_key.encode("utf-8")).hexdigest()[:12]
+    dec_cache_path = ensure_dir(cfg.dataset.cache_dir) / f"text_dec_{resolved_dataset}_{dec_hash}.pt"
+
+    if dec_cache_path.exists():
+        print(f"[Cache] Loading cached Stage-1 TextDecoder from {dec_cache_path} (skipping Stage 1!)", flush=True)
+        cached_dec = torch.load(dec_cache_path, map_location="cpu", weights_only=False)
+        decoder.load_state_dict(cached_dec["state_dict"])
+        decoder = decoder.to(device)
+        dec_history = cached_dec["history"]
+        oracle_metrics = cached_dec["oracle_metrics"]
+        print(
+            f"  [Cached Oracle Ceiling] BLEU-1={oracle_metrics['bleu_1']:.4f} | "
+            f"BLEU-4={oracle_metrics['bleu_4']:.4f} | "
+            f"CIDEr={oracle_metrics['cider']:.4f} ({oracle_metrics['cider_100']:.1f})",
+            flush=True,
+        )
+    else:
+        dec_train_loader = DataLoader(
+            BertCaptionDataset(train_items, bert_embs, tokenizer),
+            batch_size=cfg.text_decoder.batch_size,
+            shuffle=True,
+        )
+        dec_val_loader = DataLoader(
+            BertCaptionDataset(val_items, bert_embs, tokenizer),
+            batch_size=cfg.text_decoder.batch_size,
+            shuffle=False,
+        )
+        dec_history = train_text_decoder(decoder, dec_train_loader, dec_val_loader, tokenizer, cfg, device)
+        oracle_metrics = evaluate_oracle_bert(
+            decoder, val_items, bert_embs, tokenizer, device, beam_size=cfg.runtime.beam_size
+        )
+        torch.save(
+            {
+                "state_dict": {k: v.cpu() for k, v in decoder.state_dict().items()},
+                "history": dec_history,
+                "oracle_metrics": oracle_metrics,
+            },
+            dec_cache_path,
+        )
+        print(f"[Cache] Saved Stage-1 TextDecoder to {dec_cache_path} (future reruns skip Stage 1!)", flush=True)
 
     # Step 3: Train Additive/Subtractive VAE with end-to-end Caption CE + InfoNCE + Set Matching
     vae = FullResAdditiveConvVAE(
