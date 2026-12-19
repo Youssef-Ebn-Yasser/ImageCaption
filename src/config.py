@@ -31,6 +31,7 @@ class TextEncoderConfig:
     model_name: str = "bert-base-uncased"
     embed_dim: int = 768
     repeat_count: int = 147
+    center_embeddings: bool = True
     batch_size: int = 128
     max_length: int = 48
 
@@ -38,35 +39,41 @@ class TextEncoderConfig:
 @dataclass
 class ModelConfig:
     arch: str = "residual"
+    backbone: str = "resnet50"
     pretrained_encoder: bool = True
     set_matching: bool = True
     embed_scale: float = 0.5
     residual_alpha: float = 1.0
     latent_dim: int = 512
     base_channels: int = 32
-    word_embed_dim: int = 256
-    text_hidden_dim: int = 512
+    word_embed_dim: int = 384
+    text_hidden_dim: int = 768
     text_num_layers: int = 2
     use_skip_connection: bool = False
-    dropout: float = 0.2
+    dropout: float = 0.25
 
 
 @dataclass
 class TextDecoderConfig:
-    epochs: int = 20
+    epochs: int = 30
     batch_size: int = 128
-    lr: float = 1.5e-3
+    lr: float = 1.2e-3
     weight_decay: float = 1.0e-4
+    label_smoothing: float = 0.05
 
 
 @dataclass
 class VAEConfig:
     epochs: int = 25
     batch_size: int = 32
-    lr: float = 5.0e-4
+    lr: float = 3.0e-4
+    backbone_lr_scale: float = 0.2
     weight_decay: float = 1.0e-4
-    recon_weight: float = 2.0
-    cosine_weight: float = 10.0
+    recon_weight: float = 1.5
+    cosine_weight: float = 8.0
+    contrastive_weight: float = 1.0
+    contrastive_temp: float = 0.07
+    caption_ce_weight: float = 0.8
     kl_weight: float = 0.001
     kl_warmup_epochs: int = 5
     use_amp: bool = True
@@ -79,6 +86,7 @@ class RuntimeConfig:
     device: str = "auto"
     output_dir: str = "outputs"
     num_vis_samples: int = 6
+    beam_size: int = 3
 
 
 @dataclass
@@ -110,7 +118,6 @@ def _update_dataclass(obj: Any, data: Dict[str, Any]) -> None:
 
 
 def load_config(path: str | Path | None = None) -> ProjectConfig:
-    """Load YAML configuration into a typed ProjectConfig object."""
     cfg = ProjectConfig()
     if path is None:
         return cfg

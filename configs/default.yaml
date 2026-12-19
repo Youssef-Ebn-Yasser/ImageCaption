@@ -1,4 +1,4 @@
-# ImageCaption: 3x378x500 Element-Wise Additive/Subtractive VAE + HuggingFace BERT
+# ImageCaption: 3x378x500 Element-Wise Additive/Subtractive VAE + HuggingFace BERT (v2 High-BLEU)
 
 # Dataset settings
 dataset:
@@ -21,47 +21,55 @@ text_encoder:
   model_name: bert-base-uncased  # Loaded directly from HuggingFace
   embed_dim: 768                 # BERT-base hidden size
   repeat_count: 147              # 5 * 768 * 147 = 564,480 / 567,000 (99.6% of 3x378x500)
+  center_embeddings: true        # Subtract training BERT mean (kills anisotropy for sharper captions!)
   batch_size: 128                # Batch size when pre-extracting BERT embeddings
   max_length: 48                 # Max BERT token length
 
 # Model settings
 model:
-  arch: residual              # "residual" (ResNet18 VAE + exact periodic residual head) or "pixel_conv" (full conv decoder)
-  pretrained_encoder: true    # Use pretrained ResNet-18 weights for "residual" arch
-  set_matching: true          # Exact optimal permutation matching (120 perms) across the 5 unordered captions
+  arch: residual              # "residual" (ResNet VAE + exact periodic residual head) or "pixel_conv"
+  backbone: resnet50          # "resnet50" (stronger 2048-d features) or "resnet18" (lighter)
+  pretrained_encoder: true    # Use pretrained ImageNet weights for backbone
+  set_matching: true          # Exact optimal permutation matching (120 perms) over 5 unordered captions
   embed_scale: 0.5            # Scales unit-norm BERT vec by embed_scale * sqrt(768) to match [-1, 1] pixels
   residual_alpha: 1.0         # Y_target = X + alpha * E_img; recovered E_hat = (Y_hat - X) / alpha
   latent_dim: 512             # VAE latent bottleneck dimension Z
-  base_channels: 32           # Used by "pixel_conv" arch (32 -> 64 -> 128 -> 256)
-  word_embed_dim: 256
-  text_hidden_dim: 512
-  text_num_layers: 2          # 2-layer GRU for stronger Stage-1 caption fluency
-  use_skip_connection: false  # Used by "pixel_conv" arch (U-Net skip connections)
-  dropout: 0.2
+  base_channels: 32           # Used by "pixel_conv" arch
+  word_embed_dim: 384         # Upgraded from 256 for richer vocabulary decoding
+  text_hidden_dim: 768        # Matched to BERT 768-d hidden size
+  text_num_layers: 2          # 2-layer GRU decoder
+  use_skip_connection: false  # Used by "pixel_conv" arch
+  dropout: 0.25
 
 # Stage 1: BERT-Embedding -> Text Decoder training
 text_decoder:
-  epochs: 20
+  epochs: 30
   batch_size: 128
-  lr: 1.5e-3
+  lr: 1.2e-3
   weight_decay: 1.0e-4
+  label_smoothing: 0.05       # Regularizes probabilities for higher BLEU-4 & CIDEr
 
 # Stage 2: 3x378x500 Additive/Subtractive VAE training (X -> Y_hat ≈ X + alpha * E_img)
 vae:
   epochs: 25
-  batch_size: 32              # Fast with ResNet18 residual arch + AMP on Kaggle T4/P100
-  lr: 5.0e-4
+  batch_size: 32
+  lr: 3.0e-4                  # Slightly gentler lr for fine-tuning ResNet-50 cleanly
+  backbone_lr_scale: 0.2      # Lower lr on pretrained visual backbone prevents catastrophic forgetting
   weight_decay: 1.0e-4
-  recon_weight: 2.0           # Weight on element-wise pixel MSE(Y_hat, X + alpha * E_img)
-  cosine_weight: 10.0         # Weight on 1 - cos(unmap((Y_hat - X)/alpha), E_bert)
+  recon_weight: 1.5           # Weight on element-wise pixel MSE(Y_hat, X + alpha * E_img)
+  cosine_weight: 8.0          # Weight on 1 - cos(unmap((Y_hat - X)/alpha), E_bert)
+  contrastive_weight: 1.0     # In-batch InfoNCE loss kills mean-caption collapse!
+  contrastive_temp: 0.07
+  caption_ce_weight: 0.8      # End-to-end word-level CE loss through frozen TextDecoder!
   kl_weight: 0.001            # Beta in beta-VAE
-  kl_warmup_epochs: 5         # Linear KL warmup
-  use_amp: true               # Mixed precision on CUDA
+  kl_warmup_epochs: 5
+  use_amp: true
 
 # General runtime settings
 runtime:
   seed: 42
   num_workers: 2
-  device: auto                # "auto", "cuda", or "cpu"
+  device: auto
   output_dir: outputs
   num_vis_samples: 6
+  beam_size: 3                # Beam search during eval/inference (big BLEU-4 & CIDEr boost!)

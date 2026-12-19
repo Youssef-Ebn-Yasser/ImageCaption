@@ -38,17 +38,20 @@ def main() -> None:
     )
     parser.add_argument("--dataset", type=str, default="auto", choices=["auto", "flickr8k", "demo"])
     parser.add_argument("--arch", type=str, default="residual", choices=["residual", "pixel_conv"])
+    parser.add_argument("--backbone", type=str, default="resnet50", choices=["resnet50", "resnet18"])
     parser.add_argument("--bert-model", type=str, default="bert-base-uncased")
     parser.add_argument("--image-height", type=int, default=378)
     parser.add_argument("--image-width", type=int, default=500)
     parser.add_argument("--repeats", type=int, default=147)
     parser.add_argument("--alpha", type=float, default=1.0)
-    parser.add_argument("--text-epochs", type=int, default=20)
+    parser.add_argument("--text-epochs", type=int, default=30)
     parser.add_argument("--vae-epochs", type=int, default=25)
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--beam-size", type=int, default=3)
     parser.add_argument("--max-samples", type=int, default=0)
     parser.add_argument("--use-skip", action="store_true")
     parser.add_argument("--no-set-matching", action="store_true")
+    parser.add_argument("--no-centering", action="store_true")
     parser.add_argument("--skip-pull", action="store_true")
     args = parser.parse_args()
 
@@ -69,6 +72,7 @@ def main() -> None:
         "--config", "configs/default.yaml",
         "--dataset", args.dataset,
         "--arch", args.arch,
+        "--backbone", args.backbone,
         "--bert-model", args.bert_model,
         "--image-height", str(args.image_height),
         "--image-width", str(args.image_width),
@@ -77,12 +81,15 @@ def main() -> None:
         "--text-epochs", str(args.text_epochs),
         "--vae-epochs", str(args.vae_epochs),
         "--batch-size", str(args.batch_size),
+        "--beam-size", str(args.beam_size),
         "--max-samples", str(args.max_samples),
     ]
     if args.use_skip:
         cmd.append("--use-skip")
     if args.no_set_matching:
         cmd.append("--no-set-matching")
+    if args.no_centering:
+        cmd.append("--no-centering")
 
     run_cmd(cmd)
 

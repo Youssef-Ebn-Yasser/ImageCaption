@@ -319,19 +319,29 @@ class BertCaptionDataset(Dataset):
 
 
 class FullImageBertVAEDataset(Dataset):
-    """Lazy-loading dataset returning (image X [3, 378, 500], bert_embs [5, 768], image_id)."""
+    """Lazy-loading dataset returning (image X [3, 378, 500], bert_embs [5, 768], tokens [5, L], image_id)."""
 
     def __init__(
         self,
         grouped: Sequence[Dict],
         bert_embs: Dict[str, torch.Tensor],
+        tokenizer: CaptionTokenizer | None = None,
         image_height: int = 378,
         image_width: int = 500,
     ):
         self.grouped = list(grouped)
         self.bert_embs = bert_embs
+        self.tokenizer = tokenizer
         self.image_height = image_height
         self.image_width = image_width
+
+        self.tok_map: Dict[str, torch.Tensor] = {}
+        if tokenizer is not None:
+            for item in self.grouped:
+                self.tok_map[item["image_id"]] = torch.tensor(
+                    [tokenizer.encode(c, add_special_tokens=True, pad=True) for c in item["captions"]],
+                    dtype=torch.long,
+                )
 
     def __len__(self) -> int:
         return len(self.grouped)
@@ -340,4 +350,7 @@ class FullImageBertVAEDataset(Dataset):
         item = self.grouped[idx]
         x_img = load_image_tensor(item["image_path"], self.image_height, self.image_width)
         e_bert = self.bert_embs[item["image_id"]]  # [5, 768] unit-norm per caption
+        if self.tokenizer is not None:
+            toks = self.tok_map[item["image_id"]]  # [5, L]
+            return x_img, e_bert, toks, item["image_id"]
         return x_img, e_bert, item["image_id"]

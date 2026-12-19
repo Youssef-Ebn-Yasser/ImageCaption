@@ -54,6 +54,7 @@ def load_bundle(checkpoint_path: str | Path, tokenizer_path: str | Path, device:
         latent_dim=m["latent_dim"],
         base_channels=m["base_channels"],
         arch=m.get("arch", "residual"),
+        backbone=m.get("backbone", "resnet18"),
         pretrained_encoder=False,
         use_skip_connection=m["use_skip_connection"],
         dropout=0.0,
@@ -61,9 +62,10 @@ def load_bundle(checkpoint_path: str | Path, tokenizer_path: str | Path, device:
     vae.load_state_dict(ckpt["vae_state"])
     vae.eval()
 
+    bert_mean = ckpt.get("bert_mean", torch.zeros(t["embed_dim"])).to(device).float()
     bank_embs = ckpt.get("retrieval_bank_embs", torch.empty(0, t["embed_dim"])).cpu().float()
     bank_caps = ckpt.get("retrieval_bank_caps", [])
-    return cfg, tokenizer, decoder, vae, bank_embs, bank_caps
+    return cfg, tokenizer, decoder, vae, bert_mean, bank_embs, bank_caps
 
 
 @torch.no_grad()
@@ -73,6 +75,7 @@ def caption_image(
     tokenizer: CaptionTokenizer,
     decoder: BertTextDecoder,
     vae: FullResAdditiveConvVAE,
+    bert_mean: torch.Tensor,
     bank_embs: torch.Tensor,
     bank_caps: List[str],
     device: torch.device,
@@ -81,6 +84,8 @@ def caption_image(
 ) -> Tuple[Dict, Dict | None]:
     d = cfg["dataset"]
     m = cfg["model"]
+    t = cfg["text_encoder"]
+    beam_size = int(cfg.get("runtime", {}).get("beam_size", 3))
     x_img = load_image_tensor(
         image_path, image_height=d["image_height"], image_width=d["image_width"]
     ).unsqueeze(0).to(device)
@@ -88,14 +93,23 @@ def caption_image(
     out = vae.predict(x_img, sample=False)
     e_hat_unit = out["e_bert_hat_unit"][0]  # [5, 768]
 
-    gen_ids = decoder.generate(
-        e_hat_unit,
+    gen_slot0 = decoder.generate_beam(
+        e_hat_unit[0:1],
+        bos_id=tokenizer.bos_id,
+        eos_id=tokenizer.eos_id,
+        max_len=tokenizer.max_len,
+        beam_size=beam_size,
+    )
+    gen_rest = decoder.generate(
+        e_hat_unit[1:],
         bos_id=tokenizer.bos_id,
         eos_id=tokenizer.eos_id,
         max_len=tokenizer.max_len,
         temperature=0.0,
     )
-    predicted_captions = [tokenizer.decode(row.cpu().tolist()) for row in gen_ids]
+    predicted_captions = [tokenizer.decode(gen_slot0[0].cpu().tolist())] + [
+        tokenizer.decode(row.cpu().tolist()) for row in gen_rest
+    ]
 
     retrieved_caption = ""
     retrieved_sim = 0.0
@@ -120,6 +134,8 @@ def caption_image(
         result["ground_truth_all_5"] = gt_captions
         if bert_encoder is not None:
             e_gt_unit = bert_encoder.encode_texts(gt_captions, batch_size=len(gt_captions)).to(device)
+            if t.get("center_embeddings", False):
+                e_gt_unit = F.normalize(e_gt_unit - bert_mean.unsqueeze(0), p=2, dim=-1)
             if m.get("set_matching", True):
                 e_gt_matched = match_caption_set(e_hat_unit.unsqueeze(0), e_gt_unit.unsqueeze(0))[0]
             else:
@@ -156,7 +172,7 @@ def run_test_visualization(
 ) -> List[Dict]:
     if device is None:
         device = get_device("auto")
-    cfg, tokenizer, decoder, vae, bank_embs, bank_caps = load_bundle(
+    cfg, tokenizer, decoder, vae, bert_mean, bank_embs, bank_caps = load_bundle(
         checkpoint_path, tokenizer_path, device
     )
 
@@ -187,6 +203,7 @@ def run_test_visualization(
             tokenizer=tokenizer,
             decoder=decoder,
             vae=vae,
+            bert_mean=bert_mean,
             bank_embs=bank_embs,
             bank_caps=bank_caps,
             device=device,
@@ -244,6 +261,7 @@ def main() -> None:
             tokenizer=tokenizer,
             decoder=decoder,
             vae=vae,
+            bert_mean=bert_mean,
             bank_embs=bank_embs,
             bank_caps=bank_caps,
             device=device,

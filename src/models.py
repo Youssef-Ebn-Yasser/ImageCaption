@@ -34,7 +34,11 @@ def _build_all_permutations(k: int) -> torch.Tensor:
     return torch.tensor(list(itertools.permutations(range(k))), dtype=torch.long)
 
 
-def match_caption_set(e_hat_unit: torch.Tensor, e_gt_unit: torch.Tensor) -> torch.Tensor:
+def match_caption_set(
+    e_hat_unit: torch.Tensor,
+    e_gt_unit: torch.Tensor,
+    return_order: bool = False,
+):
     """Exact optimal assignment (Hungarian equivalent) over the K unordered caption slots.
 
     Args:
@@ -42,21 +46,26 @@ def match_caption_set(e_hat_unit: torch.Tensor, e_gt_unit: torch.Tensor) -> torc
         e_gt_unit : [B, K, D] ground-truth unit-norm BERT embeddings
     Returns:
         e_gt_matched: [B, K, D] ground-truth vectors reordered to maximize total cosine similarity.
+        best_order (optional): [B, K] permutation indices used to reorder tokens identically.
     """
     B, K, D = e_hat_unit.shape
     if K <= 1 or K > 6:
+        if return_order:
+            default_order = torch.arange(K, device=e_hat_unit.device).unsqueeze(0).expand(B, K)
+            return e_gt_unit, default_order
         return e_gt_unit
     with torch.no_grad():
         perms = _build_all_permutations(K).to(e_hat_unit.device)  # [P, K]
-        # Similarity matrix [B, K_pred, K_gt]
         sim = torch.bmm(e_hat_unit.float(), e_gt_unit.float().transpose(1, 2))
         slot_idx = torch.arange(K, device=e_hat_unit.device).unsqueeze(0).expand(perms.shape[0], K)
-        # Scores per permutation: [B, P]
         perm_scores = sim[:, slot_idx, perms].sum(dim=-1)
-        best_p = perm_scores.argmax(dim=-1)  # [B]
-        best_order = perms[best_p]           # [B, K]
+        best_p = perm_scores.argmax(dim=-1)
+        best_order = perms[best_p]  # [B, K]
     gather_idx = best_order.unsqueeze(-1).expand(B, K, D)
-    return torch.gather(e_gt_unit, dim=1, index=gather_idx)
+    matched = torch.gather(e_gt_unit, dim=1, index=gather_idx)
+    if return_order:
+        return matched, best_order
+    return matched
 
 
 class BertTextDecoder(nn.Module):
@@ -155,6 +164,77 @@ class BertTextDecoder(nn.Module):
 
         return torch.stack(generated, dim=1) if generated else cur_tok
 
+    @torch.no_grad()
+    def generate_beam(
+        self,
+        e_bert_unit: torch.Tensor,
+        bos_id: int,
+        eos_id: int,
+        max_len: int = 30,
+        beam_size: int = 3,
+        length_penalty: float = 0.7,
+    ) -> torch.Tensor:
+        """Exact length-normalized beam search decoding (boosts BLEU-4 & CIDEr)."""
+        if beam_size <= 1:
+            return self.generate(e_bert_unit, bos_id=bos_id, eos_id=eos_id, max_len=max_len, temperature=0.0)
+
+        B = e_bert_unit.shape[0]
+        device = e_bert_unit.device
+        results = []
+
+        for b in range(B):
+            emb = e_bert_unit[b : b + 1]  # [1, D]
+            h = self._init_hidden(emb)    # [L, 1, H]
+            cond = self.cond_proj(emb).unsqueeze(1)  # [1, 1, E]
+
+            # Active beams: list of (log_prob, tokens_list, h_state, finished)
+            beams = [(0.0, [bos_id], h, False)]
+
+            for _ in range(max_len - 1):
+                if all(item[3] for item in beams):
+                    break
+                candidates = []
+                # Batch active beams together for fast GPU step
+                active_idx = [i for i, item in enumerate(beams) if not item[3]]
+                if not active_idx:
+                    break
+                cur_toks = torch.tensor([[beams[i][1][-1]] for i in active_idx], dtype=torch.long, device=device)
+                h_batch = torch.cat([beams[i][2] for i in active_idx], dim=1)  # [L, A, H]
+                cond_batch = cond.expand(len(active_idx), 1, -1)
+
+                tok_emb = self.embedding(cur_toks)
+                out, h_next = self.gru(torch.cat([tok_emb, cond_batch], dim=-1), h_batch)
+                log_probs = F.log_softmax(self.out_proj(out[:, -1, :]), dim=-1)  # [A, V]
+                top_lp, top_ids = torch.topk(log_probs, k=beam_size, dim=-1)
+
+                for i, beam in enumerate(beams):
+                    if beam[3]:
+                        candidates.append(beam)
+
+                for pos, idx in enumerate(active_idx):
+                    base_lp, seq, _, _ = beams[idx]
+                    h_i = h_next[:, pos : pos + 1, :].contiguous()
+                    for k in range(beam_size):
+                        tok_id = int(top_ids[pos, k].item())
+                        new_lp = base_lp + float(top_lp[pos, k].item())
+                        candidates.append((new_lp, seq + [tok_id], h_i, tok_id == eos_id))
+
+                # Rank by length-normalized score
+                def _score(cand):
+                    lp, seq, _, _ = cand
+                    length = max(len(seq) - 1, 1)
+                    return lp / (length ** length_penalty)
+
+                candidates.sort(key=_score, reverse=True)
+                beams = candidates[:beam_size]
+
+            best_seq = beams[0][1][1:]  # drop <bos>
+            if len(best_seq) < max_len - 1:
+                best_seq = best_seq + [eos_id] * (max_len - 1 - len(best_seq))
+            results.append(best_seq[: max_len - 1])
+
+        return torch.tensor(results, dtype=torch.long, device=device)
+
 
 def _conv_block(in_ch: int, out_ch: int, stride: int = 1, dropout: float = 0.0) -> nn.Sequential:
     groups = 8 if out_ch % 8 == 0 else 1
@@ -183,9 +263,10 @@ class FullResAdditiveConvVAE(nn.Module):
         latent_dim: int = 512,
         base_channels: int = 32,
         arch: str = "residual",
+        backbone: str = "resnet50",
         pretrained_encoder: bool = True,
         use_skip_connection: bool = False,
-        dropout: float = 0.2,
+        dropout: float = 0.25,
     ):
         super().__init__()
         arch = arch.lower()
@@ -217,24 +298,32 @@ class FullResAdditiveConvVAE(nn.Module):
         self.use_skip_connection = use_skip_connection
 
         if self.arch == "residual":
-            # Pretrained ResNet-18 accepts exact [B, 3, 378, 500] directly (AdaptiveAvgPool2d)
-            weights = models.ResNet18_Weights.DEFAULT if pretrained_encoder else None
-            try:
-                backbone = models.resnet18(weights=weights)
-            except Exception as exc:
-                print(
-                    f"[VAE] Could not load pretrained resnet18 ({exc}); using random init.",
-                    flush=True,
-                )
-                backbone = models.resnet18(weights=None)
-            feat_dim = backbone.fc.in_features
-            backbone.fc = nn.Identity()
-            self.backbone = backbone
+            backbone_name = backbone.lower()
+            self.backbone_name = backbone_name
+            if backbone_name == "resnet50":
+                weights = models.ResNet50_Weights.DEFAULT if pretrained_encoder else None
+                try:
+                    net = models.resnet50(weights=weights)
+                except Exception as exc:
+                    print(f"[VAE] Could not load pretrained resnet50 ({exc}); using random init.", flush=True)
+                    net = models.resnet50(weights=None)
+            elif backbone_name == "resnet18":
+                weights = models.ResNet18_Weights.DEFAULT if pretrained_encoder else None
+                try:
+                    net = models.resnet18(weights=weights)
+                except Exception as exc:
+                    print(f"[VAE] Could not load pretrained resnet18 ({exc}); using random init.", flush=True)
+                    net = models.resnet18(weights=None)
+            else:
+                raise ValueError(f"Unsupported backbone '{backbone_name}'; choose 'resnet50' or 'resnet18'.")
+
+            feat_dim = net.fc.in_features
+            net.fc = nn.Identity()
+            self.backbone = net
 
             self.fc_mu = nn.Linear(feat_dim, latent_dim)
             self.fc_logvar = nn.Linear(feat_dim, latent_dim)
 
-            # Periodic residual decoder: predicts [B, 5, 768] BERT unit vectors and packs R times onto X!
             hidden = max(latent_dim * 2, 1024)
             self.res_decoder = nn.Sequential(
                 nn.Linear(latent_dim + feat_dim, hidden),
