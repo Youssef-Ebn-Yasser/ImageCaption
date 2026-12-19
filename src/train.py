@@ -520,17 +520,19 @@ def train_vae(
                 )
 
                 # End-to-end word-level caption CE loss directly from recovered (Ŷ-X)/α!
+                # Disable cuDNN RNN for this frozen-eval forward pass so PyTorch allows backward
+                # into e_hat_unit while keeping decoder dropout disabled (eval mode).
                 cap_ce = torch.tensor(0.0, device=device)
                 if cfg.vae.caption_ce_weight > 0.0:
                     B, K, L = matched_toks.shape
-                    # Train slot 0..4 directly through frozen GRU decoder
                     flat_emb = e_hat_unit.reshape(B * K, -1).float()
                     flat_tok = matched_toks.reshape(B * K, L)
                     with torch.amp.autocast("cuda", enabled=False):
-                        logits = decoder(flat_emb, flat_tok[:, :-1], emb_noise_std=0.0)
-                        cap_ce = ce_crit(
-                            logits.reshape(-1, logits.size(-1)), flat_tok[:, 1:].reshape(-1)
-                        )
+                        with torch.backends.cudnn.flags(enabled=False):
+                            logits = decoder(flat_emb, flat_tok[:, :-1], emb_noise_std=0.0)
+                            cap_ce = ce_crit(
+                                logits.reshape(-1, logits.size(-1)), flat_tok[:, 1:].reshape(-1)
+                            )
 
                 total_loss = (
                     cfg.vae.recon_weight * recon_loss
