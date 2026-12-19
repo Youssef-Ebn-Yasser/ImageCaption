@@ -39,12 +39,15 @@ class HuggingFaceBERTEncoder:
     def encode_texts(self, texts: Sequence[str], batch_size: int = 128) -> torch.Tensor:
         """Return L2-normalized [N, 768] float32 BERT embeddings (mean-pooled last hidden state)."""
         chunks: List[torch.Tensor] = []
+        batches = range(0, len(texts), batch_size)
+        is_tty = sys.stdout.isatty()
         for start in tqdm(
-            range(0, len(texts), batch_size),
+            batches,
             desc="[Step 1/4] Extracting BERT embeddings",
             file=sys.stdout,
             dynamic_ncols=True,
-            leave=True,
+            leave=False,
+            disable=not is_tty,
         ):
             batch = list(texts[start : start + batch_size])
             enc = self.tokenizer(

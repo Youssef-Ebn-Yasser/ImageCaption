@@ -178,7 +178,8 @@ def run_test_visualization(
         desc="[Step 4/4] Generating prediction plots",
         file=sys.stdout,
         dynamic_ncols=True,
-        leave=True,
+        leave=False,
+        disable=not sys.stdout.isatty(),
     ):
         res, decomp = caption_image(
             image_path=item["image_path"],

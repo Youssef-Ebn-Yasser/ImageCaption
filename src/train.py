@@ -159,7 +159,8 @@ def train_text_decoder(
             desc=f"[Step 2/4] TextDec Ep {epoch:02d}/{cfg.text_decoder.epochs:02d}",
             file=sys.stdout,
             dynamic_ncols=True,
-            leave=True,
+            leave=False,
+            disable=not sys.stdout.isatty(),
         )
         for e_bert, tokens in pbar:
             e_bert = e_bert.to(device, non_blocking=True)
@@ -172,7 +173,8 @@ def train_text_decoder(
             optimizer.step()
             total_loss += loss.item()
             n_batches += 1
-            pbar.set_postfix(loss=f"{loss.item():.3f}")
+            if sys.stdout.isatty():
+                pbar.set_postfix(loss=f"{loss.item():.3f}")
         scheduler.step()
         train_loss = total_loss / max(n_batches, 1)
 
@@ -224,7 +226,8 @@ def evaluate_oracle_bert(
         desc="[Step 2/4] Oracle BERT ceiling check",
         file=sys.stdout,
         dynamic_ncols=True,
-        leave=True,
+        leave=False,
+        disable=not sys.stdout.isatty(),
     ):
         chunk = val_items[start : start + 64]
         e_batch = torch.stack([bert_embs[it["image_id"]][0] for it in chunk], dim=0).to(device)
@@ -271,7 +274,12 @@ def evaluate_vae(
 
     amp_enabled = use_amp and (device.type == "cuda")
     for x_img, e_bert_unit, img_ids in tqdm(
-        loader, desc=desc, file=sys.stdout, dynamic_ncols=True, leave=True
+        loader,
+        desc=desc,
+        file=sys.stdout,
+        dynamic_ncols=True,
+        leave=False,
+        disable=not sys.stdout.isatty(),
     ):
         x_img = x_img.to(device, non_blocking=True)
         e_bert_unit = e_bert_unit.to(device, non_blocking=True)
@@ -385,7 +393,8 @@ def train_vae(
             desc=f"[Step 3/4] VAE Ep {epoch:02d}/{cfg.vae.epochs:02d}",
             file=sys.stdout,
             dynamic_ncols=True,
-            leave=True,
+            leave=False,
+            disable=not sys.stdout.isatty(),
         )
         for x_img, e_bert_unit, _ in pbar:
             x_img = x_img.to(device, non_blocking=True)
@@ -428,7 +437,8 @@ def train_vae(
             sums["kl"] += (kl_scale * kl_loss).item()
             sums["cos"] += cos_loss.item()
             n_batches += 1
-            pbar.set_postfix(mse=f"{recon_loss.item():.4f}", cos=f"{cos_val.item():.3f}")
+            if sys.stdout.isatty():
+                pbar.set_postfix(mse=f"{recon_loss.item():.4f}", cos=f"{cos_val.item():.3f}")
 
         scheduler.step()
         for k in sums:
