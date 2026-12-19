@@ -1,4 +1,4 @@
-# ImageCaption: Residual Additive VAE
+# ImageCaption: Element-Wise Additive/Subtractive Conv-VAE
 
 # Dataset settings
 dataset:
@@ -9,25 +9,23 @@ dataset:
   test_ratio: 0.1
   max_samples: 0              # 0 = use all images; >0 = limit for quick debugging
   demo_num_images: 160        # Used only when dataset.name == "demo"
-  image_size: 224
+  image_size: 64              # Input/output image spatial size (must be divisible by grid_size)
   min_word_freq: 2
   max_caption_len: 30
   cache_dir: outputs/cache
 
 # Model settings
 model:
-  mode: vae                   # "vae" (img -> z -> img+txt) or "cvae" (img+txt posterior, img prior)
-  backbone: resnet18          # "resnet18", "resnet50", or "simple_cnn" (offline/fast fallback)
-  pretrained_backbone: true
-  embed_dim: 512              # Shared dimension D for v_img and e_txt
-  latent_dim: 256             # VAE latent space dimension Z
-  hidden_dim: 512             # MLP / GRU hidden dimension
+  grid_size: 16               # Embedding grid (3 * 16 * 16 = 768-dim text embedding)
+  embed_scale: 0.5            # Scales unit-norm e_txt by embed_scale * sqrt(embed_dim) to match [-1, 1] pixels
+  residual_alpha: 1.0         # Y_target = X + alpha * E_img; recovered E_hat = (Y_hat - X) / alpha
+  latent_dim: 512             # Conv-VAE latent bottleneck dimension Z
+  base_channels: 64           # Base channel width for Conv2d encoder / ConvTranspose2d decoder
   word_embed_dim: 256
-  residual_alpha: 1.0         # y_target = v_img + alpha * e_txt; recovered e_txt = (y_hat - v_img) / alpha
-  normalize_embeddings: true  # L2-normalize v_img and e_txt so magnitudes match for addition/subtraction
-  use_skip_connection: false  # If false, decoder must reconstruct BOTH v_img and e_txt purely from z
+  text_hidden_dim: 512
+  use_skip_connection: false  # Optional U-Net skip connections inside Conv-VAE (false = pure VAE bottleneck)
   dropout: 0.2
-  text_token_dropout: 0.1     # Slight denoising dropout in Stage 1 Text AE for smoother latent space
+  text_token_dropout: 0.1     # Slight denoising dropout in Stage 1 Text AE for smoother embedding space
 
 # Stage 1: Text Autoencoder training
 text_ae:
@@ -36,18 +34,18 @@ text_ae:
   lr: 1.5e-3
   weight_decay: 1.0e-4
 
-# Stage 2: Residual Additive VAE training
+# Stage 2: Image-to-Image Conv-VAE training (X -> Y_hat ≈ X + alpha * E_img)
 vae:
-  epochs: 35
-  batch_size: 128
-  lr: 1.0e-3
+  epochs: 40
+  batch_size: 64
+  lr: 5.0e-4
   weight_decay: 1.0e-4
-  kl_weight: 0.002            # Beta in beta-VAE (calibrated for summed-L2 ELBO & strong caption fidelity)
-  kl_warmup_epochs: 10        # Linear warmup to prevent posterior collapse
-  recon_weight: 1.0           # Weight on summed-L2 MSE(y_hat, v_img + alpha * e_txt)
-  cosine_weight: 5.0          # Weight on 1 - cos((y_hat - v_img)/alpha, e_txt)
+  recon_weight: 10.0          # Weight on element-wise pixel MSE(Y_hat, X + alpha * E_img)
+  cosine_weight: 5.0          # Weight on 1 - cos(unmap((Y_hat - X)/alpha), e_txt)
+  kl_weight: 0.0002           # Beta in beta-VAE (prevents posterior collapse while preserving diversity)
+  kl_warmup_epochs: 10        # Linear KL warmup epochs
   caption_ce_weight: 0.5      # Weight on end-to-end TextDecoder CE loss from subtracted embedding
-  finetune_text_decoder: true # Allow TextDecoder to adapt gently to subtracted embeddings
+  finetune_text_decoder: true # Gently adapt TextDecoder to recovered (Y_hat - X)/alpha embeddings
   text_decoder_lr_scale: 0.2
 
 # General runtime settings

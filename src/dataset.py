@@ -1,4 +1,4 @@
-"""Dataset loading, Flickr8k auto-discovery, synthetic demo generation, and feature caching."""
+"""Dataset loading, Flickr8k auto-discovery, synthetic demo generation, and image caching."""
 
 from __future__ import annotations
 
@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
+import numpy as np
 import torch
 from PIL import Image, ImageDraw
-from torch.utils.data import DataLoader, Dataset
-from torchvision import transforms
+from torch.utils.data import Dataset
 from tqdm import tqdm
 
 from src.tokenizer import CaptionTokenizer
@@ -27,17 +27,19 @@ class CaptionRecord:
     caption: str
 
 
-def build_image_transform(image_size: int = 224) -> transforms.Compose:
-    return transforms.Compose(
-        [
-            transforms.Resize((image_size, image_size)),
-            transforms.ToTensor(),
-            transforms.Normalize(
-                mean=[0.485, 0.456, 0.406],
-                std=[0.229, 0.224, 0.225],
-            ),
-        ]
-    )
+def load_image_tensor(image_path: str | Path, image_size: int = 64) -> torch.Tensor:
+    """Load an RGB image as a float tensor scaled strictly to [-1, 1], shape [3, H, W]."""
+    img = Image.open(image_path).convert("RGB").resize((image_size, image_size), Image.BICUBIC)
+    arr = np.asarray(img, dtype=np.float32) / 255.0  # [H, W, 3] in [0, 1]
+    tensor = torch.from_numpy(arr).permute(2, 0, 1).contiguous()  # [3, H, W]
+    return tensor * 2.0 - 1.0  # [-1, 1]
+
+
+def denormalize_image(tensor: torch.Tensor) -> np.ndarray:
+    """Convert a [-1, 1] tensor [3, H, W] to a displayable uint8 RGB array [H, W, 3]."""
+    x = tensor.detach().cpu().float().clamp(-1.0, 1.0)
+    x = (x + 1.0) * 0.5
+    return (x.permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
 
 
 def _find_flickr8k_in_root(root: Path) -> Tuple[Path | None, Path | None]:
@@ -55,7 +57,6 @@ def _find_flickr8k_in_root(root: Path) -> Tuple[Path | None, Path | None]:
             cand_dir = parent / img_dir_name
             if cand_dir.is_dir():
                 return cap_file, cand_dir
-        # Search sibling or nested folders once
         for cand_dir in parent.rglob("*"):
             if cand_dir.is_dir() and any(cand_dir.glob("*.jpg")):
                 return cap_file, cand_dir
@@ -99,7 +100,7 @@ def _parse_flickr8k_captions(cap_file: Path, img_dir: Path) -> List[CaptionRecor
 def generate_demo_dataset(
     demo_dir: str | Path = "outputs/demo_data",
     num_images: int = 160,
-    image_size: int = 224,
+    image_size: int = 64,
     seed: int = 42,
 ) -> List[CaptionRecord]:
     """Generate a clean synthetic shape-caption dataset for fast smoke tests."""
@@ -123,6 +124,8 @@ def generate_demo_dataset(
     shapes = ["circle", "square", "triangle"]
     positions = ["left", "center", "right"]
 
+    # Draw at slightly higher resolution then resize nicely
+    draw_size = max(image_size, 128)
     records: List[CaptionRecord] = []
     color_names = list(colors.keys())
     bg_names = list(backgrounds.keys())
@@ -138,16 +141,16 @@ def generate_demo_dataset(
         img_path = img_dir / img_name
 
         if not img_path.exists():
-            img = Image.new("RGB", (image_size, image_size), backgrounds[bg])
+            img = Image.new("RGB", (draw_size, draw_size), backgrounds[bg])
             draw = ImageDraw.Draw(img)
-            r = int(image_size * (0.14 if size_label == "small" else 0.23))
+            r = int(draw_size * (0.14 if size_label == "small" else 0.23))
             cx_map = {
-                "left": int(image_size * 0.28),
-                "center": int(image_size * 0.50),
-                "right": int(image_size * 0.72),
+                "left": int(draw_size * 0.28),
+                "center": int(draw_size * 0.50),
+                "right": int(draw_size * 0.72),
             }
             cx = cx_map[pos]
-            cy = int(image_size * 0.50)
+            cy = int(draw_size * 0.50)
             rgb = colors[color]
 
             if shape == "circle":
@@ -181,7 +184,7 @@ def load_records(
     auto_download: bool = True,
     max_samples: int = 0,
     demo_num_images: int = 160,
-    image_size: int = 224,
+    image_size: int = 64,
     seed: int = 42,
 ) -> Tuple[List[CaptionRecord], str]:
     """Load Flickr8k (auto-detected / downloaded) or fallback synthetic demo dataset."""
@@ -199,13 +202,7 @@ def load_records(
     search_roots: List[Path] = []
     if data_dir:
         search_roots.append(Path(data_dir))
-    search_roots.extend(
-        [
-            Path("/kaggle/input"),
-            Path("data"),
-            Path("datasets"),
-        ]
-    )
+    search_roots.extend([Path("/kaggle/input"), Path("data"), Path("datasets")])
 
     cap_file = None
     img_dir = None
@@ -215,7 +212,6 @@ def load_records(
             break
 
     if (cap_file is None or img_dir is None) and auto_download and name in ("flickr8k", "auto"):
-        # Attempt kagglehub download when running on Kaggle or when flickr8k is explicitly requested
         should_try = (name == "flickr8k") or Path("/kaggle").exists()
         if should_try:
             try:
@@ -290,10 +286,11 @@ def split_records_by_image(
     val_ids = set(img_ids[n_train : n_train + n_val])
     test_ids = set(img_ids[n_train + n_val :])
 
-    train_recs = [r for r in records if r.image_id in train_ids]
-    val_recs = [r for r in records if r.image_id in val_ids]
-    test_recs = [r for r in records if r.image_id in test_ids]
-    return train_recs, val_recs, test_recs
+    return (
+        [r for r in records if r.image_id in train_ids],
+        [r for r in records if r.image_id in val_ids],
+        [r for r in records if r.image_id in test_ids],
+    )
 
 
 def group_captions_by_image(records: Sequence[CaptionRecord]) -> Dict[str, List[CaptionRecord]]:
@@ -303,71 +300,34 @@ def group_captions_by_image(records: Sequence[CaptionRecord]) -> Dict[str, List[
     return dict(grouped)
 
 
-class _UniqueImageDataset(Dataset):
-    def __init__(self, items: List[Tuple[str, str]], transform: transforms.Compose):
-        self.items = items
-        self.transform = transform
-
-    def __len__(self) -> int:
-        return len(self.items)
-
-    def __getitem__(self, idx: int):
-        img_id, img_path = self.items[idx]
-        img = Image.open(img_path).convert("RGB")
-        return img_id, self.transform(img)
-
-
-def extract_and_cache_image_features(
+def cache_resized_images(
     records: Sequence[CaptionRecord],
-    backbone: torch.nn.Module,
     cache_dir: str | Path,
-    backbone_name: str,
     dataset_name: str,
     image_size: int,
-    device: torch.device,
-    batch_size: int = 64,
-    num_workers: int = 2,
 ) -> Dict[str, torch.Tensor]:
-    """Extract and cache frozen CNN features per unique image for ultra-fast VAE epochs."""
-    unique_items: Dict[str, str] = {}
-    for r in records:
-        unique_items[r.image_id] = r.image_path
+    """Cache resized RGB images as compact uint8 [3, H, W] tensors (~100 MB for all Flickr8k at 64x64)."""
+    unique_items: Dict[str, str] = {r.image_id: r.image_path for r in records}
     items = sorted(unique_items.items(), key=lambda x: x[0])
 
-    # Include hash of image IDs so cache invalidates if subset changes
-    key_str = f"{dataset_name}|{backbone_name}|{image_size}|" + ",".join(k for k, _ in items)
+    key_str = f"{dataset_name}|{image_size}|" + ",".join(k for k, _ in items)
     cache_hash = hashlib.md5(key_str.encode("utf-8")).hexdigest()[:12]
-    cache_path = ensure_dir(cache_dir) / f"img_feats_{dataset_name}_{backbone_name}_{cache_hash}.pt"
+    cache_path = ensure_dir(cache_dir) / f"imgs_u8_{dataset_name}_{image_size}_{cache_hash}.pt"
 
     if cache_path.exists():
-        print(f"[Cache] Loading cached image features from {cache_path}")
+        print(f"[Cache] Loading cached images from {cache_path}")
         return torch.load(cache_path, map_location="cpu", weights_only=True)
 
-    print(f"[Cache] Extracting features for {len(items)} unique images using {backbone_name}...")
-    transform = build_image_transform(image_size)
-    ds = _UniqueImageDataset(items, transform)
-    loader = DataLoader(
-        ds,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers if device.type == "cuda" else 0,
-        pin_memory=(device.type == "cuda"),
-    )
+    print(f"[Cache] Loading & resizing {len(items)} unique images to {image_size}x{image_size}...")
+    images: Dict[str, torch.Tensor] = {}
+    for img_id, img_path in tqdm(items, desc="Caching images", leave=False):
+        img = Image.open(img_path).convert("RGB").resize((image_size, image_size), Image.BICUBIC)
+        arr = np.asarray(img, dtype=np.uint8)
+        images[img_id] = torch.from_numpy(arr.copy()).permute(2, 0, 1).contiguous()  # [3, H, W] uint8
 
-    backbone = backbone.to(device)
-    backbone.eval()
-    features: Dict[str, torch.Tensor] = {}
-
-    with torch.no_grad():
-        for img_ids, imgs in tqdm(loader, desc="Extracting image features", leave=False):
-            imgs = imgs.to(device, non_blocking=True)
-            feats = backbone(imgs).cpu()
-            for img_id, feat in zip(img_ids, feats):
-                features[img_id] = feat
-
-    torch.save(features, cache_path)
-    print(f"[Cache] Saved image features to {cache_path}")
-    return features
+    torch.save(images, cache_path)
+    print(f"[Cache] Saved resized images to {cache_path}")
+    return images
 
 
 class CaptionDataset(Dataset):
@@ -387,17 +347,17 @@ class CaptionDataset(Dataset):
         return self.tokens[idx]
 
 
-class ImageCaptionFeatureDataset(Dataset):
-    """Dataset returning (raw_image_feature, caption_token_ids, image_id, caption_str)."""
+class PixelImageCaptionDataset(Dataset):
+    """Dataset returning actual image tensors X in [-1, 1]^{3xHxW} and tokenized captions."""
 
     def __init__(
         self,
         records: Sequence[CaptionRecord],
-        image_features: Dict[str, torch.Tensor],
+        image_cache: Dict[str, torch.Tensor],
         tokenizer: CaptionTokenizer,
     ):
         self.records = list(records)
-        self.image_features = image_features
+        self.image_cache = image_cache
         self.tokens = torch.tensor(
             [tokenizer.encode(r.caption, add_special_tokens=True, pad=True) for r in self.records],
             dtype=torch.long,
@@ -408,9 +368,6 @@ class ImageCaptionFeatureDataset(Dataset):
 
     def __getitem__(self, idx: int):
         rec = self.records[idx]
-        return (
-            self.image_features[rec.image_id],
-            self.tokens[idx],
-            rec.image_id,
-            rec.caption,
-        )
+        img_u8 = self.image_cache[rec.image_id]
+        img = img_u8.float() / 255.0 * 2.0 - 1.0  # [-1, 1] float32 [3, H, W]
+        return img, self.tokens[idx], rec.image_id, rec.caption

@@ -1,44 +1,43 @@
-# ImageCaption — Residual Additive VAE
+# ImageCaption — Element-Wise Pixel-Space Conv-VAE
 
-An experimental **PyTorch** image captioning architecture built around a **Variational Autoencoder (VAE)** with **additive embedding composition and subtractive recovery**.
+An experimental **PyTorch** image captioning architecture built around a pure image-to-image **Convolutional Variational Autoencoder (Conv-VAE)** using **literal element-wise image + text-embedding addition and subtraction**.
 
-> **Core Idea:** Instead of predicting caption words directly from image features, train a **VAE** to take an image representation $v_{\text{img}}$ as input and generate the **combined** image + text embedding $y = v_{\text{img}} + \alpha \cdot e_{\text{txt}}$. At test time, generate $\hat{y}$ from the image alone and **subtract the image** to recover the text embedding:
-> $$\hat{e}_{\text{txt}} = \frac{\hat{y} - v_{\text{img}}}{\alpha}$$
-> then decode $\hat{e}_{\text{txt}}$ back into a caption!
+> **Core Idea:**
+> - **Training:** Input **ONLY** the raw image $X \in [-1, 1]^{3 \times H \times W}$. Map the caption's text embedding $e_{\text{txt}} \in \mathbb{R}^{3 G^2}$ losslessly into an image-shaped tensor $E_{\text{img}} \in \mathbb{R}^{3 \times H \times W}$ and train the Conv-VAE to output the **element-wise sum**:
+>   $$Y_{\text{target}} = X + \alpha \cdot E_{\text{img}}$$
+> - **Inference:** Input **ONLY** the raw image $X$, generate $\hat{Y} = \text{ConvVAE}(X)$, **subtract the input image element-wise**:
+>   $$\hat{E}_{\text{img}} = \frac{\hat{Y} - X}{\alpha}$$
+>   invert $\hat{E}_{\text{img}}$ back to $\hat{e}_{\text{txt}}$, and decode the caption text!
 
 ---
 
-## How It Works
+## Architecture & Exact Invertible Mapping
 
 ```text
-STAGE 1 — Text Autoencoder (learns a smooth, decodable text embedding space)
-  Caption tokens ──► BiGRU TextEncoder ──► e_txt (512-d, L2-normed) ──► GRU TextDecoder ──► Reconstructed caption
+STAGE 1 — Text Autoencoder (learns a smooth, decodable 768-d caption embedding)
+  Caption tokens ──► BiGRU TextEncoder ──► e_txt (768-d = 3×16×16, unit-norm) ──► GRU TextDecoder ──► Caption
 
-STAGE 2 — Residual Additive VAE (image -> image + text embedding)
-  Training:
-    Image ──► Frozen ResNet ──► Projection ──► v_img (512-d, L2-normed)
-    Target output: y_target = v_img + α · e_txt
-    VAE Encoder(v_img) ──► (μ, log σ²) ──► z ──► VAE Decoder ──► ŷ  ≈  v_img + α · e_txt
-    (Optional CVAE mode: posterior q(z | v_img, e_txt), prior p(z | v_img))
+STAGE 2 — Element-Wise Pixel-Space Conv-VAE
+  Exact Invertible Mapping (zero learned parameters, roundtrip error ~1e-7):
+    embed_to_image(e_txt):  reshape (3, G, G) ──► block-tile to (3, H, W)   [default: 16×16 → 64×64]
+    image_to_embed(E_img):  avg-pool blocks   ──► flatten (3×G×G)
 
-  Testing (image ONLY):
-    Image ──► v_img ──► VAE ──► ŷ
-    Subtract image:  ê_txt = (ŷ - v_img) / α
-    ê_txt ──► GRU TextDecoder ──► Predicted caption (+ diverse samples & nearest-neighbor check)
+  Training (input = ONLY image X):
+    X (3×H×W) ──► Conv2d Encoder ──► (μ, log σ²) ──► z ──► Upsample+Conv Decoder ──► Ŷ (3×H×W)
+    Target (element-wise):  Y_target = X + α · E_img
+    Loss = pixel MSE(Ŷ, Y_target) + cosine(unmap((Ŷ - X)/α), e_txt) + β·KL + caption CE
+
+  Inference (input = ONLY image X):
+    X ──► ConvVAE(X) ──► Ŷ ──► Ê = (Ŷ - X) / α ──► ê_txt = image_to_embed(Ê) ──► TextDecoder ──► Caption
 ```
 
-### Why Feature Space Instead of Raw Pixels?
-Adding a small text embedding directly onto raw RGB pixels ($H \times W \times 3$) causes magnitude mismatch and forces the VAE to waste almost all capacity reconstructing background pixel textures rather than semantic caption meaning. Performing the addition and subtraction inside a shared, **L2-normalized 512-d embedding space** makes the exact algebraic identity `y_hat - v_img ≈ alpha * e_txt` well-conditioned, fast to train, and directly interpretable via cosine similarity.
-
 ### Key Features
-- **Exact Add / Subtract Pipeline:** Literally computes `y_target = v_img + alpha * e_txt` during training and `e_txt_hat = (y_hat - v_img) / alpha` at test time.
-- **Two Latent Modes:**
-  - `vae` *(default)*: Standard image-only VAE matching the core idea 1-to-1.
-  - `cvae`: Conditional VAE (`q(z | v_img, e_txt)` posterior, `p(z | v_img)` prior) to model Flickr8k's 5-captions-per-image diversity.
-- **Fast Feature Caching:** Pre-extracts frozen ResNet-18/50 features once so every VAE epoch runs in ~1 second on a Kaggle GPU.
-- **Rich Loss & Metrics:** Tracks combined MSE, KL divergence (with linear warmup), post-subtraction cosine similarity `cos(y_hat - v_img, e_txt)`, and corpus **BLEU-1 / BLEU-4** (zero NLTK downloads needed).
-- **Kaggle Auto-Detection:** Automatically locates Flickr8k in `/kaggle/input` (both `captions.txt` and `Flickr8k.token.txt` formats), tries `kagglehub` if missing on Kaggle, and falls back to a built-in synthetic shape dataset (`demo`) for instant offline smoke tests.
-- **Visual Diagnostics:** Automatically generates `training_curves.png` and `sample_predictions.png` comparing Ground Truth, Greedy Prediction from `y_hat - v_img`, Diverse Sampled Caption, and Nearest-Neighbor Retrieved Caption.
+- **True Image-to-Image Conv-VAE:** Only the image tensor `X` ever enters the network — in both training and inference.
+- **Literal Element-Wise Sum & Subtraction:** Exact invertible block-tiling / average-pooling maps any `768`-dim text embedding to `(3, H, W)` and back with `~1e-7` max roundtrip error.
+- **Visual Decomposition Output:** Automatically saves `pixel_decomposition.png` showing `Input X`, `Target E_img`, `Target X + α·E_img`, `Conv-VAE Output Ŷ`, and `Subtracted Residual (Ŷ - X)/α` side-by-side!
+- **Artifact-Free Upsampling:** Uses `nearest Upsample + Conv2d` instead of raw transposed convolutions to prevent checkerboard artifacts in the subtracted residual.
+- **Optional U-Net Skips (`--use-skip`):** Disabled by default (`false`) so the model is a pure bottleneck Conv-VAE; enable to test residual skip connections.
+- **Kaggle Auto-Detection:** Auto-finds Flickr8k in `/kaggle/input` (`captions.txt` or `Flickr8k.token.txt`), downloads via `kagglehub` if missing on Kaggle, or falls back to the built-in synthetic `demo` dataset offline.
 
 ---
 
@@ -47,17 +46,18 @@ Adding a small text embedding directly onto raw RGB pixels ($H \times W \times 3
 ```text
 ImageCaption/
 ├── configs/
-│   └── default.yaml       # Hyperparameters, dataset, and model settings
+│   └── default.yaml       # Image size, grid size, alpha, Conv-VAE & training settings
 ├── src/
 │   ├── config.py          # Typed YAML config loader
-│   ├── dataset.py         # Flickr8k loader, Kaggle auto-discovery, demo generator, feature cache
-│   ├── models.py          # ImageFeatureBackbone, TextAutoencoder, ResidualCaptionVAE
+│   ├── dataset.py         # Flickr8k loader, compact uint8 image cache, demo generator
+│   ├── models.py          # TextAutoencoder & PixelResidualCaptionVAE (pure Conv-VAE)
 │   ├── tokenizer.py       # Word tokenizer with vocab save/load
-│   ├── train.py           # Two-stage training + BLEU & subtraction-recovery evaluation
-│   ├── infer.py           # Single-image inference & test grid visualization
-│   └── utils.py           # Seed, device, smoothed BLEU, plotting helpers
+│   ├── train.py           # Two-stage training + roundtrip check + BLEU evaluation
+│   ├── infer.py           # Single-image inference + pixel decomposition & prediction grids
+│   └── utils.py           # Seed, device, smoothed BLEU, Matplotlib visualizations
 ├── kaggle_run.py          # One-cell Kaggle clone/pull & run helper
 ├── requirements.txt
+├── LICENSE
 ├── .gitignore
 └── README.md
 ```
@@ -66,9 +66,9 @@ ImageCaption/
 
 ## Quick Start on Kaggle (One Cell)
 
-1. Open a new Kaggle Notebook and turn on **GPU** (`Settings → Accelerator → GPU T4 x2` or `P100`).
-2. *(Recommended)* Attach the **Flickr8k** dataset (`adityajn105/flickr8k`) via **Add Input**. *(If omitted, the script attempts `kagglehub` download or falls back to the built-in demo dataset.)*
-3. Paste this into a **single cell** and run:
+1. Open a new Kaggle Notebook with **GPU** enabled (`Settings → Accelerator → GPU T4 x2` or `P100`).
+2. *(Recommended)* Attach the **Flickr8k** dataset (`adityajn105/flickr8k`) via **Add Input**.
+3. Paste and run this **single cell**:
 
 ```python
 import os, subprocess, sys
@@ -82,38 +82,35 @@ else:
     subprocess.run(["git", "-C", repo_dir, "pull", "--ff-only"], check=True)
 
 subprocess.run(
-    [sys.executable, "kaggle_run.py", "--skip-pull", "--dataset", "auto", "--mode", "vae"],
+    [sys.executable, "kaggle_run.py", "--skip-pull", "--dataset", "auto", "--image-size", "64", "--grid-size", "16"],
     cwd=repo_dir,
     check=True,
 )
 
-for plot in ("training_curves.png", "sample_predictions.png"):
+for plot in ("training_curves.png", "pixel_decomposition.png", "sample_predictions.png"):
     path = os.path.join(repo_dir, "outputs", plot)
     if os.path.exists(path):
         print(f"\n--- {plot} ---")
         display(Image(filename=path))
 ```
 
-> Tip: Switch `--mode vae` to `--mode cvae` to compare Conditional VAE diverse caption generation, or add `--use-skip` to allow a residual skip connection in the VAE decoder.
-
 ---
 
 ## Local Usage
 
 ```bash
-# Install dependencies
 pip install -r requirements.txt
 
-# Fast offline smoke test using the built-in synthetic shape dataset
-python src/train.py --dataset demo --backbone simple_cnn --no-pretrained --text-epochs 5 --vae-epochs 8
+# Fast offline smoke test (built-in synthetic shape dataset)
+python src/train.py --dataset demo --text-epochs 5 --vae-epochs 10 --max-samples 80
 
-# Train on Flickr8k (standard VAE mode)
-python src/train.py --dataset flickr8k --data-dir /path/to/flickr8k --mode vae
+# Train on Flickr8k
+python src/train.py --dataset flickr8k --data-dir /path/to/flickr8k --image-size 64 --grid-size 16 --alpha 1.0
 
-# Train on Flickr8k (Conditional VAE mode for diverse captions)
-python src/train.py --dataset flickr8k --data-dir /path/to/flickr8k --mode cvae
+# Optional: compare with U-Net skip connections inside the Conv-VAE
+python src/train.py --dataset flickr8k --data-dir /path/to/flickr8k --use-skip
 
-# Caption any custom image
+# Caption a single image
 python src/infer.py --image path/to/photo.jpg --num-diverse 3
 ```
 
@@ -121,15 +118,15 @@ python src/infer.py --image path/to/photo.jpg --num-diverse 3
 
 ## Outputs Generated
 
-After training finishes, the `outputs/` folder contains:
-- `residual_caption_vae.pt` — Model weights + caption retrieval embedding bank
+- `pixel_residual_vae.pt` — Trained weights + caption retrieval bank
 - `tokenizer.json` — Vocabulary learned on the training split only
-- `metrics.json` — Best validation & held-out test metrics (`MSE`, `cos(y_hat, y)`, `cos(e_hat, e)`, `BLEU-1`, `BLEU-4`)
-- `training_curves.png` — Stage 1 AE loss, Stage 2 VAE losses, recovery cosine similarity, and BLEU curves
-- `sample_predictions.png` & `sample_predictions.json` — Visual test predictions with subtraction recovery scores
+- `metrics.json` — Roundtrip error, pixel MSE, residual MSE, `cos(Ŷ, X+αE)`, `cos(ê, e_gt)`, `BLEU-1`, `BLEU-4`
+- `training_curves.png` — Stage 1 & Stage 2 loss curves, recovery cosine, and BLEU
+- `pixel_decomposition.png` — Side-by-side panels: `X`, `E_img`, `X + α·E_img`, `Ŷ`, and `(Ŷ - X)/α`
+- `sample_predictions.png` & `sample_predictions.json` — Held-out test captions & nearest-neighbor checks
 
 ---
 
 ## License
 
-MIT License — feel free to experiment, fork, and improve!
+MIT License — see [LICENSE](LICENSE).

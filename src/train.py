@@ -1,11 +1,11 @@
-"""Two-stage training script for Residual Additive VAE Image Captioning.
+"""Two-stage training for Element-Wise Pixel-Space Additive/Subtractive Conv-VAE.
 
-Stage 1: Train Text Autoencoder (TextEncoder + TextDecoder) to learn a smooth,
-         decodable D-dimensional caption embedding space.
-Stage 2: Train ResidualCaptionVAE where:
-           Target (train):   y_target  = v_img + alpha * e_txt
-           Recovery (test):  e_txt_hat = (y_hat - v_img) / alpha
-         Evaluates subtraction recovery cosine similarity & corpus BLEU every epoch.
+Stage 1: Train Text Autoencoder (TextEncoder + TextDecoder) so caption embeddings
+         e_txt (dim = 3 * grid_size * grid_size) decode fluently back into words.
+Stage 2: Train PixelResidualCaptionVAE (pure image-to-image Conv-VAE):
+           Input (train & test): ONLY image tensor X in [-1, 1]^{3 x H x W}
+           Target (train)      : Y_target = X + alpha * embed_to_image(e_txt)
+           Recovery (test)     : E_hat = (Y_hat - X) / alpha -> image_to_embed(E_hat) -> TextDecoder
 """
 
 from __future__ import annotations
@@ -20,9 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
-from tqdm import tqdm
 
-# Allow running directly as `python src/train.py` or `python -m src.train`
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -30,13 +28,13 @@ from src.config import ProjectConfig, load_config
 from src.dataset import (
     CaptionDataset,
     CaptionRecord,
-    ImageCaptionFeatureDataset,
-    extract_and_cache_image_features,
+    PixelImageCaptionDataset,
+    cache_resized_images,
     group_captions_by_image,
     load_records,
     split_records_by_image,
 )
-from src.models import ImageFeatureBackbone, ResidualCaptionVAE, TextAutoencoder
+from src.models import PixelResidualCaptionVAE, TextAutoencoder
 from src.tokenizer import CaptionTokenizer, clean_and_tokenize
 from src.utils import (
     compute_corpus_bleu,
@@ -49,23 +47,24 @@ from src.utils import (
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train Residual Additive VAE for Image Captioning")
+    parser = argparse.ArgumentParser(
+        description="Train Element-Wise Pixel-Space Conv-VAE for Image Captioning"
+    )
     parser.add_argument("--config", type=str, default="configs/default.yaml")
     parser.add_argument("--dataset", type=str, default=None, choices=["auto", "flickr8k", "demo"])
     parser.add_argument("--data-dir", type=str, default=None)
-    parser.add_argument("--mode", type=str, default=None, choices=["vae", "cvae"])
-    parser.add_argument("--backbone", type=str, default=None, choices=["resnet18", "resnet50", "simple_cnn"])
-    parser.add_argument("--no-pretrained", action="store_true")
+    parser.add_argument("--image-size", type=int, default=None)
+    parser.add_argument("--grid-size", type=int, default=None)
+    parser.add_argument("--alpha", type=float, default=None)
     parser.add_argument("--text-epochs", type=int, default=None)
     parser.add_argument("--vae-epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--max-samples", type=int, default=None)
-    parser.add_argument("--alpha", type=float, default=None)
     parser.add_argument("--use-skip", action="store_true")
     parser.add_argument("--output-dir", type=str, default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--no-infer", action="store_true", help="Skip post-training visual inference")
+    parser.add_argument("--no-infer", action="store_true")
     return parser.parse_args()
 
 
@@ -74,12 +73,12 @@ def apply_overrides(cfg: ProjectConfig, args: argparse.Namespace) -> ProjectConf
         cfg.dataset.name = args.dataset
     if args.data_dir is not None:
         cfg.dataset.data_dir = args.data_dir
-    if args.mode is not None:
-        cfg.model.mode = args.mode
-    if args.backbone is not None:
-        cfg.model.backbone = args.backbone
-    if args.no_pretrained:
-        cfg.model.pretrained_backbone = False
+    if args.image_size is not None:
+        cfg.dataset.image_size = args.image_size
+    if args.grid_size is not None:
+        cfg.model.grid_size = args.grid_size
+    if args.alpha is not None:
+        cfg.model.residual_alpha = args.alpha
     if args.text_epochs is not None:
         cfg.text_ae.epochs = args.text_epochs
     if args.vae_epochs is not None:
@@ -89,8 +88,6 @@ def apply_overrides(cfg: ProjectConfig, args: argparse.Namespace) -> ProjectConf
         cfg.vae.batch_size = args.batch_size
     if args.max_samples is not None:
         cfg.dataset.max_samples = args.max_samples
-    if args.alpha is not None:
-        cfg.model.residual_alpha = args.alpha
     if args.use_skip:
         cfg.model.use_skip_connection = True
     if args.output_dir is not None:
@@ -99,6 +96,13 @@ def apply_overrides(cfg: ProjectConfig, args: argparse.Namespace) -> ProjectConf
         cfg.runtime.device = args.device
     if args.seed is not None:
         cfg.runtime.seed = args.seed
+
+    if cfg.dataset.image_size % cfg.model.grid_size != 0:
+        raise ValueError(
+            f"image_size ({cfg.dataset.image_size}) must be divisible by grid_size ({cfg.model.grid_size})"
+        )
+    if cfg.dataset.image_size % 16 != 0:
+        raise ValueError(f"image_size ({cfg.dataset.image_size}) must be divisible by 16")
     return cfg
 
 
@@ -110,16 +114,16 @@ def train_text_autoencoder(
     cfg: ProjectConfig,
     device: torch.device,
 ) -> Dict[str, List[float]]:
-    print(f"\n=== Stage 1: Training Text Autoencoder ({cfg.text_ae.epochs} epochs) ===")
+    print(
+        f"\n=== Stage 1: Training Text Autoencoder "
+        f"(embed_dim={cfg.model.embed_dim} = 3x{cfg.model.grid_size}x{cfg.model.grid_size}, "
+        f"epochs={cfg.text_ae.epochs}) ==="
+    )
     text_ae = text_ae.to(device)
     optimizer = torch.optim.AdamW(
-        text_ae.parameters(),
-        lr=cfg.text_ae.lr,
-        weight_decay=cfg.text_ae.weight_decay,
+        text_ae.parameters(), lr=cfg.text_ae.lr, weight_decay=cfg.text_ae.weight_decay
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(cfg.text_ae.epochs, 1)
-    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(cfg.text_ae.epochs, 1))
     criterion = nn.CrossEntropyLoss(ignore_index=tokenizer.pad_id)
 
     history: Dict[str, List[float]] = {"train_loss": [], "val_loss": []}
@@ -130,21 +134,16 @@ def train_text_autoencoder(
         text_ae.train()
         total_loss = 0.0
         n_batches = 0
-
         for tokens in train_loader:
             tokens = tokens.to(device, non_blocking=True)
-            targets = tokens[:, 1:]
             logits, _ = text_ae(tokens)
-            loss = criterion(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
-
+            loss = criterion(logits.reshape(-1, logits.size(-1)), tokens[:, 1:].reshape(-1))
             optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(text_ae.parameters(), 2.0)
             optimizer.step()
-
             total_loss += loss.item()
             n_batches += 1
-
         scheduler.step()
         train_loss = total_loss / max(n_batches, 1)
 
@@ -154,16 +153,14 @@ def train_text_autoencoder(
         with torch.no_grad():
             for tokens in val_loader:
                 tokens = tokens.to(device, non_blocking=True)
-                targets = tokens[:, 1:]
                 logits, _ = text_ae(tokens)
-                loss = criterion(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
+                loss = criterion(logits.reshape(-1, logits.size(-1)), tokens[:, 1:].reshape(-1))
                 val_total += loss.item()
                 val_batches += 1
         val_loss = val_total / max(val_batches, 1)
 
         history["train_loss"].append(train_loss)
         history["val_loss"].append(val_loss)
-
         if val_loss < best_val:
             best_val = val_loss
             best_state = {k: v.cpu().clone() for k, v in text_ae.state_dict().items()}
@@ -180,14 +177,13 @@ def train_text_autoencoder(
 
 
 @torch.no_grad()
-def evaluate_vae(
-    vae: ResidualCaptionVAE,
+def evaluate_pixel_vae(
+    vae: PixelResidualCaptionVAE,
     text_ae: TextAutoencoder,
     val_loader: DataLoader,
     val_records_by_img: Dict[str, List[CaptionRecord]],
-    image_features: Dict[str, torch.Tensor],
+    image_cache: Dict[str, torch.Tensor],
     tokenizer: CaptionTokenizer,
-    cfg: ProjectConfig,
     device: torch.device,
 ) -> Dict[str, float]:
     vae.eval()
@@ -196,52 +192,60 @@ def evaluate_vae(
     total_recon = 0.0
     total_txt_cos = 0.0
     total_comb_cos = 0.0
+    total_img_rec_err = 0.0
     n_batches = 0
 
-    for raw_feats, tokens, _, _ in val_loader:
-        raw_feats = raw_feats.to(device, non_blocking=True)
+    for x_img, tokens, _, _ in val_loader:
+        x_img = x_img.to(device, non_blocking=True)
         tokens = tokens.to(device, non_blocking=True)
-        e_txt = text_ae.encoder(tokens)
-        # Test-time forward: NO text given to encoder/posterior!
-        out = vae(raw_feats, e_txt=None, sample=False)
-        y_target = vae.combine(out["v_img"], e_txt)
+        e_txt_unit = text_ae.encoder(tokens)
+        e_img_gt = vae.embed_to_image(e_txt_unit)
+        y_target = vae.combine(x_img, e_img_gt)
 
-        recon = ((out["y_hat"] - y_target) ** 2).sum(dim=-1).mean().item()
-        txt_cos = F.cosine_similarity(out["e_txt_hat"], e_txt, dim=-1).mean().item()
-        comb_cos = F.cosine_similarity(out["y_hat"], y_target, dim=-1).mean().item()
+        # Inference uses ONLY image X!
+        out = vae(x_img, sample=False)
+        y_hat = out["y_hat"]
+        e_txt_hat_unit = out["e_txt_hat_unit"]
+
+        recon = F.mse_loss(y_hat, y_target).item()
+        txt_cos = F.cosine_similarity(e_txt_hat_unit, e_txt_unit, dim=-1).mean().item()
+        comb_cos = F.cosine_similarity(y_hat.flatten(1), y_target.flatten(1), dim=-1).mean().item()
+        # Sanity check exact pixel error of recovered residual E_hat vs E_gt
+        res_mse = F.mse_loss(out["e_img_hat"], e_img_gt).item()
 
         total_recon += recon
         total_txt_cos += txt_cos
         total_comb_cos += comb_cos
+        total_img_rec_err += res_mse
         n_batches += 1
 
-    # Compute greedy caption BLEU per unique image in validation split
+    # Greedy BLEU per unique image
     img_ids = sorted(val_records_by_img.keys())
-    raw_batch = torch.stack([image_features[iid] for iid in img_ids], dim=0).to(device)
     hyp_tokens: List[List[str]] = []
     ref_tokens_list: List[List[List[str]]] = []
 
-    chunk_size = 128
+    chunk_size = 64
     for start in range(0, len(img_ids), chunk_size):
-        chunk = raw_batch[start : start + chunk_size]
-        e_txt_hat, _, _ = vae.predict_text_embedding(chunk, sample=False)
-        if cfg.model.normalize_embeddings:
-            e_txt_hat = F.normalize(e_txt_hat, p=2, dim=-1)
+        chunk_ids = img_ids[start : start + chunk_size]
+        x_batch = torch.stack(
+            [image_cache[iid].float() / 255.0 * 2.0 - 1.0 for iid in chunk_ids], dim=0
+        ).to(device)
+        out = vae.predict(x_batch, sample=False)
         gen_ids = text_ae.decoder.generate(
-            e_txt_hat,
+            out["e_txt_hat_unit"],
             bos_id=tokenizer.bos_id,
             eos_id=tokenizer.eos_id,
             max_len=tokenizer.max_len,
             temperature=0.0,
         )
-        for row_ids, iid in zip(gen_ids.cpu().tolist(), img_ids[start : start + chunk_size]):
+        for row_ids, iid in zip(gen_ids.cpu().tolist(), chunk_ids):
             hyp_tokens.append(tokenizer.decode_tokens(row_ids))
-            refs = [clean_and_tokenize(r.caption) for r in val_records_by_img[iid]]
-            ref_tokens_list.append(refs)
+            ref_tokens_list.append([clean_and_tokenize(r.caption) for r in val_records_by_img[iid]])
 
     bleu = compute_corpus_bleu(ref_tokens_list, hyp_tokens, max_n=4)
     return {
         "val_recon": total_recon / max(n_batches, 1),
+        "val_residual_mse": total_img_rec_err / max(n_batches, 1),
         "val_txt_cosine": total_txt_cos / max(n_batches, 1),
         "val_comb_cosine": total_comb_cos / max(n_batches, 1),
         "val_bleu1": bleu["bleu_1"],
@@ -249,26 +253,27 @@ def evaluate_vae(
     }
 
 
-def train_residual_vae(
-    vae: ResidualCaptionVAE,
+def train_pixel_vae(
+    vae: PixelResidualCaptionVAE,
     text_ae: TextAutoencoder,
     train_loader: DataLoader,
     val_loader: DataLoader,
     val_records_by_img: Dict[str, List[CaptionRecord]],
-    image_features: Dict[str, torch.Tensor],
+    image_cache: Dict[str, torch.Tensor],
     tokenizer: CaptionTokenizer,
     cfg: ProjectConfig,
     device: torch.device,
 ) -> Tuple[Dict[str, List[float]], Dict[str, float]]:
     print(
-        f"\n=== Stage 2: Training Residual Additive VAE "
-        f"(mode={cfg.model.mode}, alpha={cfg.model.residual_alpha}, "
+        f"\n=== Stage 2: Training Pixel-Space Conv-VAE "
+        f"(X[3x{cfg.dataset.image_size}x{cfg.dataset.image_size}] -> "
+        f"X + {cfg.model.residual_alpha}*E_img, "
         f"skip={cfg.model.use_skip_connection}, epochs={cfg.vae.epochs}) ==="
     )
     vae = vae.to(device)
     text_ae = text_ae.to(device)
 
-    # Freeze text encoder so target embedding space e_txt never collapses!
+    # Freeze TextEncoder so target embedding map E_img stays fixed & never collapses
     for p in text_ae.encoder.parameters():
         p.requires_grad = False
     text_ae.encoder.eval()
@@ -297,6 +302,7 @@ def train_residual_vae(
         "train_cos": [],
         "train_cap_ce": [],
         "val_recon": [],
+        "val_residual_mse": [],
         "val_txt_cosine": [],
         "val_comb_cosine": [],
         "val_bleu1": [],
@@ -322,35 +328,31 @@ def train_residual_vae(
         sums = {"total": 0.0, "recon": 0.0, "kl": 0.0, "cos": 0.0, "cap_ce": 0.0}
         n_batches = 0
 
-        for raw_feats, tokens, _, _ in train_loader:
-            raw_feats = raw_feats.to(device, non_blocking=True)
+        for x_img, tokens, _, _ in train_loader:
+            x_img = x_img.to(device, non_blocking=True)
             tokens = tokens.to(device, non_blocking=True)
 
             with torch.no_grad():
-                e_txt = text_ae.encoder(tokens)
+                e_txt_unit = text_ae.encoder(tokens)
+                e_img_gt = vae.embed_to_image(e_txt_unit)
+                # LITERAL element-wise addition: Y_target = X + alpha * E_img
+                y_target = vae.combine(x_img, e_img_gt)
 
-            out = vae(raw_feats, e_txt=e_txt, sample=True)
-            y_target = out["y_target"]
+            # Conv-VAE receives ONLY the input image X!
+            out = vae(x_img, sample=True)
             y_hat = out["y_hat"]
-            e_txt_hat = out["e_txt_hat"]
+            e_txt_hat_unit = out["e_txt_hat_unit"]
 
-            # 1. Combined output reconstruction: y_hat ≈ v_img + alpha * e_txt
-            #    Sum over embedding dim (mean over batch) to match KL sum scale in ELBO.
-            recon_loss = ((y_hat - y_target) ** 2).sum(dim=-1).mean()
-            # 2. Subtracted embedding alignment: (y_hat - v_img)/alpha ≈ e_txt
-            cos_loss = (1.0 - F.cosine_similarity(e_txt_hat, e_txt, dim=-1)).mean()
+            # 1. Element-wise pixel MSE between Y_hat and (X + alpha * E_img)
+            recon_loss = F.mse_loss(y_hat, y_target)
+            # 2. Cosine alignment of recovered embedding after subtracting X
+            cos_loss = (1.0 - F.cosine_similarity(e_txt_hat_unit, e_txt_unit, dim=-1)).mean()
             # 3. KL divergence regularization
             kl_loss = out["kl_loss"]
-
-            # 4. End-to-end caption decoding loss directly from subtracted embedding
+            # 4. End-to-end caption decoding CE loss directly from recovered embedding
             cap_ce_loss = torch.tensor(0.0, device=device)
             if cfg.vae.caption_ce_weight > 0.0:
-                dec_emb = (
-                    F.normalize(e_txt_hat, p=2, dim=-1)
-                    if cfg.model.normalize_embeddings
-                    else e_txt_hat
-                )
-                logits = text_ae.decoder(dec_emb, tokens[:, :-1])
+                logits = text_ae.decoder(e_txt_hat_unit, tokens[:, :-1])
                 cap_ce_loss = ce_criterion(
                     logits.reshape(-1, logits.size(-1)), tokens[:, 1:].reshape(-1)
                 )
@@ -371,7 +373,7 @@ def train_residual_vae(
 
             sums["total"] += total_loss.item()
             sums["recon"] += recon_loss.item()
-            sums["kl"] += kl_loss.item()
+            sums["kl"] += (kl_scale * kl_loss).item()
             sums["cos"] += cos_loss.item()
             sums["cap_ce"] += cap_ce_loss.item()
             n_batches += 1
@@ -380,20 +382,12 @@ def train_residual_vae(
         for k in sums:
             history[f"train_{k}"].append(sums[k] / max(n_batches, 1))
 
-        val_metrics = evaluate_vae(
-            vae,
-            text_ae,
-            val_loader,
-            val_records_by_img,
-            image_features,
-            tokenizer,
-            cfg,
-            device,
+        val_metrics = evaluate_pixel_vae(
+            vae, text_ae, val_loader, val_records_by_img, image_cache, tokenizer, device
         )
         for k, v in val_metrics.items():
             history[k].append(v)
 
-        # Select checkpoint balancing embedding recovery and caption BLEU
         selection_score = 0.5 * val_metrics["val_txt_cosine"] + 0.5 * val_metrics["val_bleu1"]
         if selection_score > best_score:
             best_score = selection_score
@@ -403,9 +397,10 @@ def train_residual_vae(
 
         if epoch == 1 or epoch % max(1, cfg.vae.epochs // 10) == 0 or epoch == cfg.vae.epochs:
             print(
-                f"  [VAE] Epoch {epoch:02d}/{cfg.vae.epochs:02d} | "
-                f"mse={history['train_recon'][-1]:.5f} | kl={history['train_kl'][-1]:.3f} | "
-                f"val_cos(e_hat,e)={val_metrics['val_txt_cosine']:.3f} | "
+                f"  [ConvVAE] Epoch {epoch:02d}/{cfg.vae.epochs:02d} | "
+                f"px_mse={history['train_recon'][-1]:.4f} | "
+                f"cos(ê,e)={val_metrics['val_txt_cosine']:.3f} | "
+                f"cos(Ŷ,Y)={val_metrics['val_comb_cosine']:.3f} | "
                 f"BLEU-1={val_metrics['val_bleu1']:.3f} | BLEU-4={val_metrics['val_bleu4']:.3f}"
             )
 
@@ -413,7 +408,6 @@ def train_residual_vae(
         vae.load_state_dict(best_vae_state)
     if best_dec_state is not None:
         text_ae.decoder.load_state_dict(best_dec_state)
-
     return history, best_metrics
 
 
@@ -426,9 +420,12 @@ def main() -> None:
     device = get_device(cfg.runtime.device)
     out_dir = ensure_dir(cfg.runtime.output_dir)
 
-    print(f"[Run] Device: {device} | Mode: {cfg.model.mode} | Output dir: {out_dir}")
+    print(
+        f"[Run] Device: {device} | Image: 3x{cfg.dataset.image_size}x{cfg.dataset.image_size} | "
+        f"Grid: {cfg.model.grid_size}x{cfg.model.grid_size} (embed_dim={cfg.model.embed_dim}) | "
+        f"alpha={cfg.model.residual_alpha} | Output: {out_dir}"
+    )
 
-    # 1. Load records and split strictly by image ID
     records, resolved_dataset = load_records(
         dataset_name=cfg.dataset.name,
         data_dir=cfg.dataset.data_dir,
@@ -451,7 +448,6 @@ def main() -> None:
         f"test={len(test_recs)} caps ({len(group_captions_by_image(test_recs))} imgs)"
     )
 
-    # 2. Build tokenizer on training captions only (no leakage)
     tokenizer = CaptionTokenizer.fit(
         [r.caption for r in train_recs],
         min_freq=cfg.dataset.min_word_freq,
@@ -460,34 +456,23 @@ def main() -> None:
     tokenizer.save(out_dir / "tokenizer.json")
     print(f"[Tokenizer] Vocab size: {tokenizer.vocab_size} (max_len={tokenizer.max_len})")
 
-    # 3. Extract & cache frozen image backbone features
-    backbone = ImageFeatureBackbone(
-        name=cfg.model.backbone,
-        pretrained=cfg.model.pretrained_backbone,
-    )
-    raw_img_dim = backbone.out_dim
-    image_features = extract_and_cache_image_features(
+    image_cache = cache_resized_images(
         records=records,
-        backbone=backbone,
         cache_dir=cfg.dataset.cache_dir,
-        backbone_name=cfg.model.backbone,
         dataset_name=resolved_dataset,
         image_size=cfg.dataset.image_size,
-        device=device,
-        batch_size=64,
-        num_workers=cfg.runtime.num_workers,
     )
 
-    # 4. Stage 1: Train Text Autoencoder
+    # Stage 1: Text Autoencoder
     text_ae = TextAutoencoder(
         vocab_size=tokenizer.vocab_size,
         word_embed_dim=cfg.model.word_embed_dim,
-        hidden_dim=cfg.model.hidden_dim,
+        hidden_dim=cfg.model.text_hidden_dim,
         embed_dim=cfg.model.embed_dim,
         pad_id=tokenizer.pad_id,
+        unk_id=tokenizer.unk_id,
         dropout=cfg.model.dropout,
         token_dropout=cfg.model.text_token_dropout,
-        normalize=cfg.model.normalize_embeddings,
     )
     text_train_loader = DataLoader(
         CaptionDataset(train_recs, tokenizer),
@@ -503,87 +488,86 @@ def main() -> None:
         text_ae, text_train_loader, text_val_loader, tokenizer, cfg, device
     )
 
-    # 5. Stage 2: Train Residual Additive VAE
-    vae = ResidualCaptionVAE(
-        raw_img_dim=raw_img_dim,
-        embed_dim=cfg.model.embed_dim,
-        latent_dim=cfg.model.latent_dim,
-        hidden_dim=cfg.model.hidden_dim,
-        mode=cfg.model.mode,
+    # Stage 2: Image-to-Image Conv-VAE (X -> X + alpha * E_img)
+    vae = PixelResidualCaptionVAE(
+        image_size=cfg.dataset.image_size,
+        grid_size=cfg.model.grid_size,
+        embed_scale=cfg.model.embed_scale,
         residual_alpha=cfg.model.residual_alpha,
-        normalize_embeddings=cfg.model.normalize_embeddings,
+        latent_dim=cfg.model.latent_dim,
+        base_channels=cfg.model.base_channels,
         use_skip_connection=cfg.model.use_skip_connection,
-        dropout=cfg.model.dropout,
+        dropout=cfg.model.dropout * 0.5,
     )
+    # Sanity check exact invertibility of embed_to_image <-> image_to_embed once!
+    with torch.no_grad():
+        dummy_e = F.normalize(torch.randn(2, cfg.model.embed_dim), p=2, dim=-1)
+        dummy_x = torch.randn(2, 3, cfg.dataset.image_size, cfg.dataset.image_size)
+        dummy_y = vae.combine(dummy_x, vae.embed_to_image(dummy_e))
+        roundtrip_e = vae.image_to_embed(vae.subtract_image(dummy_y, dummy_x))
+        rt_err = (roundtrip_e - dummy_e).abs().max().item()
+        print(f"[Check] Exact element-wise roundtrip error |(X + αE - X)/α - E|_max = {rt_err:.2e}")
+
     vae_train_loader = DataLoader(
-        ImageCaptionFeatureDataset(train_recs, image_features, tokenizer),
+        PixelImageCaptionDataset(train_recs, image_cache, tokenizer),
         batch_size=cfg.vae.batch_size,
         shuffle=True,
+        num_workers=0,
     )
     vae_val_loader = DataLoader(
-        ImageCaptionFeatureDataset(val_recs, image_features, tokenizer),
+        PixelImageCaptionDataset(val_recs, image_cache, tokenizer),
         batch_size=cfg.vae.batch_size,
         shuffle=False,
+        num_workers=0,
     )
     val_by_img = group_captions_by_image(val_recs)
-    vae_history, best_val_metrics = train_residual_vae(
-        vae,
-        text_ae,
-        vae_train_loader,
-        vae_val_loader,
-        val_by_img,
-        image_features,
-        tokenizer,
-        cfg,
-        device,
+    vae_history, best_val_metrics = train_pixel_vae(
+        vae, text_ae, vae_train_loader, vae_val_loader, val_by_img, image_cache, tokenizer, cfg, device
     )
 
-    # 6. Evaluate on held-out test split (image -> VAE -> y_hat -> subtract image -> text)
+    # Test evaluation
     test_loader = DataLoader(
-        ImageCaptionFeatureDataset(test_recs, image_features, tokenizer),
+        PixelImageCaptionDataset(test_recs, image_cache, tokenizer),
         batch_size=cfg.vae.batch_size,
         shuffle=False,
+        num_workers=0,
     )
     test_by_img = group_captions_by_image(test_recs)
-    test_metrics = evaluate_vae(
-        vae, text_ae, test_loader, test_by_img, image_features, tokenizer, cfg, device
+    test_metrics = evaluate_pixel_vae(
+        vae, text_ae, test_loader, test_by_img, image_cache, tokenizer, device
     )
     print(
-        "\n=== Test Set Results (Image -> VAE -> y_hat -> y_hat - Image -> Text) ===\n"
-        f"  Combined MSE   : {test_metrics['val_recon']:.5f}\n"
-        f"  cos(y_hat, y)  : {test_metrics['val_comb_cosine']:.4f}\n"
-        f"  cos(e_hat, e)  : {test_metrics['val_txt_cosine']:.4f}  (after subtracting image!)\n"
-        f"  BLEU-1         : {test_metrics['val_bleu1']:.4f}\n"
-        f"  BLEU-4         : {test_metrics['val_bleu4']:.4f}"
+        "\n=== Test Set Results (X -> ConvVAE -> Ŷ -> (Ŷ - X)/α -> Text) ===\n"
+        f"  Pixel MSE (Ŷ vs X+αE) : {test_metrics['val_recon']:.5f}\n"
+        f"  Residual MSE (Ê vs E) : {test_metrics['val_residual_mse']:.5f}\n"
+        f"  cos(Ŷ, X + αE)        : {test_metrics['val_comb_cosine']:.4f}\n"
+        f"  cos(ê, e_gt)          : {test_metrics['val_txt_cosine']:.4f}  (after subtracting X!)\n"
+        f"  BLEU-1                : {test_metrics['val_bleu1']:.4f}\n"
+        f"  BLEU-4                : {test_metrics['val_bleu4']:.4f}"
     )
 
-    # 7. Precompute training caption embedding bank for nearest-neighbor retrieval inspection
-    bank_caps: List[str] = []
-    bank_embs: List[torch.Tensor] = []
+    # Build nearest-neighbor caption bank
     seen_caps = set()
-    text_ae.eval()
     unique_train_recs = []
     for r in train_recs:
         if r.caption not in seen_caps:
             seen_caps.add(r.caption)
             unique_train_recs.append(r)
 
+    bank_embs: List[torch.Tensor] = []
+    text_ae.eval()
     with torch.no_grad():
-        cap_ds = CaptionDataset(unique_train_recs, tokenizer)
-        cap_loader = DataLoader(cap_ds, batch_size=256, shuffle=False)
+        cap_loader = DataLoader(CaptionDataset(unique_train_recs, tokenizer), batch_size=256, shuffle=False)
         for batch_tokens in cap_loader:
-            emb = text_ae.encoder(batch_tokens.to(device)).cpu()
-            bank_embs.append(F.normalize(emb, p=2, dim=-1))
-        bank_caps = [r.caption for r in unique_train_recs]
+            bank_embs.append(text_ae.encoder(batch_tokens.to(device)).cpu())
     bank_tensor = torch.cat(bank_embs, dim=0) if bank_embs else torch.empty(0, cfg.model.embed_dim)
+    bank_caps = [r.caption for r in unique_train_recs]
 
-    # 8. Save checkpoint, splits, metrics, and training curves
-    ckpt_path = out_dir / "residual_caption_vae.pt"
+    ckpt_path = out_dir / "pixel_residual_vae.pt"
     torch.save(
         {
             "config": cfg.to_dict(),
             "dataset_name": resolved_dataset,
-            "raw_img_dim": raw_img_dim,
             "vocab_size": tokenizer.vocab_size,
             "text_ae_state": text_ae.state_dict(),
             "vae_state": vae.state_dict(),
@@ -608,8 +592,11 @@ def main() -> None:
     save_json(
         {
             "dataset": resolved_dataset,
-            "mode": cfg.model.mode,
+            "image_size": cfg.dataset.image_size,
+            "grid_size": cfg.model.grid_size,
+            "embed_dim": cfg.model.embed_dim,
             "residual_alpha": cfg.model.residual_alpha,
+            "roundtrip_max_error": rt_err,
             "best_val": best_val_metrics,
             "test": test_metrics,
             "elapsed_seconds": round(time.time() - start_time, 2),
@@ -621,7 +608,6 @@ def main() -> None:
     print(f"[Saved] Curves     : {out_dir / 'training_curves.png'}")
     print(f"[Saved] Metrics    : {out_dir / 'metrics.json'}")
 
-    # 9. Run visual sample predictions on held-out test images
     if not args.no_infer:
         from src.infer import run_test_visualization
 
@@ -630,6 +616,7 @@ def main() -> None:
             tokenizer_path=out_dir / "tokenizer.json",
             splits_path=out_dir / "splits.json",
             output_path=out_dir / "sample_predictions.png",
+            decomp_path=out_dir / "pixel_decomposition.png",
             num_samples=cfg.runtime.num_vis_samples,
             num_diverse=cfg.runtime.num_diverse_samples,
             temperature=cfg.runtime.sample_temperature,

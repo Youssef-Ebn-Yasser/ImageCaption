@@ -1,11 +1,4 @@
-"""One-cell Kaggle runner: clone/pull the GitHub repo and run training + visualization.
-
-Paste this single block into a Kaggle Notebook cell (with GPU enabled):
-
-    !git clone https://github.com/Youssef-Ebn-Yasser/ImageCaption.git 2>/dev/null || (cd ImageCaption && git pull)
-    %cd ImageCaption
-    !python kaggle_run.py --dataset auto --mode vae
-"""
+"""One-cell Kaggle runner: clone/pull the GitHub repo and run pixel-space Conv-VAE training."""
 
 from __future__ import annotations
 
@@ -25,11 +18,9 @@ def run_cmd(cmd: list[str], cwd: Path | None = None) -> None:
 
 
 def ensure_repo(repo_url: str, target_dir: Path) -> Path:
-    # Already inside the repo root?
     if (Path.cwd() / "src" / "train.py").exists():
         print(f"[Repo] Running inside existing repo: {Path.cwd()}")
         return Path.cwd()
-
     if (target_dir / ".git").exists():
         print(f"[Repo] Pulling latest updates in {target_dir}...")
         run_cmd(["git", "pull", "--ff-only"], cwd=target_dir)
@@ -40,14 +31,16 @@ def ensure_repo(repo_url: str, target_dir: Path) -> Path:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Pull repo and run Residual Additive VAE on Kaggle")
+    parser = argparse.ArgumentParser(
+        description="Pull repo and run Element-Wise Pixel-Space Conv-VAE on Kaggle"
+    )
     parser.add_argument("--dataset", type=str, default="auto", choices=["auto", "flickr8k", "demo"])
-    parser.add_argument("--mode", type=str, default="vae", choices=["vae", "cvae"])
-    parser.add_argument("--backbone", type=str, default="resnet18", choices=["resnet18", "resnet50", "simple_cnn"])
-    parser.add_argument("--text-epochs", type=int, default=20)
-    parser.add_argument("--vae-epochs", type=int, default=35)
-    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--image-size", type=int, default=64)
+    parser.add_argument("--grid-size", type=int, default=16)
     parser.add_argument("--alpha", type=float, default=1.0)
+    parser.add_argument("--text-epochs", type=int, default=20)
+    parser.add_argument("--vae-epochs", type=int, default=40)
+    parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--max-samples", type=int, default=0)
     parser.add_argument("--use-skip", action="store_true")
     parser.add_argument("--skip-pull", action="store_true")
@@ -56,7 +49,6 @@ def main() -> None:
     work_dir = Path.cwd() if args.skip_pull else ensure_repo(REPO_URL, REPO_DIR)
     os.chdir(work_dir)
 
-    # Install lightweight missing dependency (kagglehub / pyyaml) silently if needed
     try:
         import yaml  # noqa: F401
         import kagglehub  # noqa: F401
@@ -68,12 +60,12 @@ def main() -> None:
         "src/train.py",
         "--config", "configs/default.yaml",
         "--dataset", args.dataset,
-        "--mode", args.mode,
-        "--backbone", args.backbone,
+        "--image-size", str(args.image_size),
+        "--grid-size", str(args.grid_size),
+        "--alpha", str(args.alpha),
         "--text-epochs", str(args.text_epochs),
         "--vae-epochs", str(args.vae_epochs),
         "--batch-size", str(args.batch_size),
-        "--alpha", str(args.alpha),
         "--max-samples", str(args.max_samples),
     ]
     if args.use_skip:
@@ -81,11 +73,10 @@ def main() -> None:
 
     run_cmd(cmd)
 
-    # Display plots automatically when executed inside a Jupyter/Kaggle notebook
     try:
         from IPython.display import Image, display
 
-        for img_name in ("training_curves.png", "sample_predictions.png"):
+        for img_name in ("training_curves.png", "pixel_decomposition.png", "sample_predictions.png"):
             img_path = Path("outputs") / img_name
             if img_path.exists():
                 print(f"\n--- {img_name} ---")

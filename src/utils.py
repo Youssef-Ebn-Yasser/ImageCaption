@@ -138,11 +138,11 @@ def plot_training_curves(
     if vae_history.get("train_total"):
         epochs = range(1, len(vae_history["train_total"]) + 1)
         ax.plot(epochs, vae_history["train_total"], label="Train Total", lw=2)
-        ax.plot(epochs, vae_history["train_recon"], label="Train MSE (img+txt)", lw=1.8)
-        ax.plot(epochs, vae_history["train_kl"], label="Train KL", lw=1.5, linestyle=":")
+        ax.plot(epochs, vae_history["train_recon"], label="Train Pixel MSE (X+αE)", lw=1.8)
+        ax.plot(epochs, vae_history["train_kl"], label="Train KL (scaled)", lw=1.5, linestyle=":")
         if vae_history.get("val_recon"):
-            ax.plot(epochs, vae_history["val_recon"], label="Val MSE (img+txt)", lw=1.8, linestyle="--")
-    ax.set_title("Stage 2: Residual VAE Losses")
+            ax.plot(epochs, vae_history["val_recon"], label="Val Pixel MSE (X+αE)", lw=1.8, linestyle="--")
+    ax.set_title("Stage 2: Conv-VAE Losses")
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Loss")
     ax.grid(True, alpha=0.3)
@@ -155,19 +155,19 @@ def plot_training_curves(
         ax.plot(
             epochs,
             vae_history["val_txt_cosine"],
-            label="cos(y_hat - v_img, e_txt)",
+            label="cos(unmap((Ŷ - X)/α), e_txt)",
             lw=2,
             color="#2a9d8f",
         )
         ax.plot(
             epochs,
             vae_history["val_comb_cosine"],
-            label="cos(y_hat, v_img + e_txt)",
+            label="cos(Ŷ, X + αE)",
             lw=2,
             color="#e76f51",
             linestyle="--",
         )
-    ax.set_title("Embedding Recovery (After Image Subtraction)")
+    ax.set_title("Embedding Recovery (After Pixel Subtraction)")
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Cosine Similarity")
     ax.set_ylim(-0.2, 1.05)
@@ -231,19 +231,90 @@ def plot_prediction_grid(
         sim = item.get("txt_cosine", 0.0)
         lines = [
             f"GT: {gt}",
-            f"Pred (y_hat - img): {pred}",
+            f"Pred ((Ŷ - X)/α): {pred}",
         ]
         if retrieved:
             lines.append(f"Nearest GT: {retrieved}")
         if item.get("diverse"):
             lines.append(f"Sampled: {item['diverse'][0]}")
-        lines.append(f"Recovery cos(e_hat, e_gt) = {sim:.3f}")
+        lines.append(f"Recovery cos(ê, e) = {sim:.3f}")
 
         ax.set_title("\n".join(lines), fontsize=9.5, loc="left", pad=8)
 
     fig.suptitle(
-        "Residual Additive VAE — Test Predictions (Image -> VAE -> y_hat -> y_hat - Image -> Text)",
+        "Element-Wise Conv-VAE — Test Predictions (X -> ConvVAE -> Ŷ -> (Ŷ - X)/α -> Text)",
         fontsize=13,
+        fontweight="bold",
+        y=1.01,
+    )
+    plt.tight_layout()
+    ensure_dir(Path(save_path).parent)
+    plt.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _tensor_to_vis_rgb(t: torch.Tensor, scale: str = "image") -> np.ndarray:
+    """Convert [3, H, W] tensor into uint8 RGB array for visualization."""
+    x = t.detach().cpu().float()
+    if scale == "image":
+        x = (x.clamp(-1.0, 1.0) + 1.0) * 0.5
+    elif scale == "combined":
+        lo = x.min()
+        hi = x.max()
+        x = (x - lo) / (hi - lo).clamp(min=1e-6)
+    else:  # embedding residual centered around 0 -> gray 0.5
+        abs_max = x.abs().quantile(0.99).clamp(min=1e-3)
+        x = (x / (2.0 * abs_max) + 0.5).clamp(0.0, 1.0)
+    return (x.permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+
+
+def plot_pixel_decomposition(
+    items: List[Dict],
+    save_path: str | Path,
+) -> None:
+    """Visualize the literal element-wise pipeline: X, E_gt, X+αE, Ŷ, and (Ŷ-X)/α."""
+    if not items:
+        return
+    n = len(items)
+    fig, axes = plt.subplots(n, 5, figsize=(16, 3.2 * n))
+    if n == 1:
+        axes = np.array([axes])
+
+    col_titles = [
+        "Input Image\nX",
+        "Target Text Map\nE_img (from GT)",
+        "Target Combined\nY = X + α·E_img",
+        "Conv-VAE Output\nŶ = ConvVAE(X)",
+        "Subtracted Residual\nÊ = (Ŷ - X) / α",
+    ]
+    for c, title in enumerate(col_titles):
+        axes[0, c].set_title(title, fontsize=11, fontweight="bold", pad=10)
+
+    for r, item in enumerate(items):
+        panels = [
+            (item["x_img"], "image"),
+            (item["e_img_gt"], "residual"),
+            (item["y_target"], "combined"),
+            (item["y_hat"], "combined"),
+            (item["e_img_hat"], "residual"),
+        ]
+        for c, (tensor, mode) in enumerate(panels):
+            ax = axes[r, c]
+            ax.imshow(_tensor_to_vis_rgb(tensor, scale=mode))
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if c == 0:
+                ax.set_ylabel(
+                    f"cos={item['txt_cosine']:.3f}",
+                    fontsize=9.5,
+                    fontweight="bold",
+                )
+        caption_note = f"GT: {item['ground_truth']}   |   Pred: {item['predicted']}"
+        axes[r, 2].set_xlabel(caption_note, fontsize=8.5, labelpad=6)
+
+    fig.suptitle(
+        "Pixel-Space Element-Wise Addition & Subtraction Decomposition",
+        fontsize=14,
         fontweight="bold",
         y=1.01,
     )
