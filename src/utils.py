@@ -111,6 +111,27 @@ def compute_corpus_bleu(
     return scores
 
 
+def compute_diversity_metrics(caption_sets: Sequence[Sequence[Sequence[str]]]) -> Dict[str, float]:
+    """Compute mean Div-1 and Div-2 (unique unigram/bigram ratios) across K captions per image."""
+    div1_list: List[float] = []
+    div2_list: List[float] = []
+    for caps in caption_sets:
+        unigrams: List[str] = []
+        bigrams: List[Tuple[str, str]] = []
+        for toks in caps:
+            unigrams.extend(toks)
+            if len(toks) >= 2:
+                bigrams.extend(zip(toks[:-1], toks[1:]))
+        if unigrams:
+            div1_list.append(len(set(unigrams)) / len(unigrams))
+        if bigrams:
+            div2_list.append(len(set(bigrams)) / len(bigrams))
+    return {
+        "div_1": float(np.mean(div1_list)) if div1_list else 0.0,
+        "div_2": float(np.mean(div2_list)) if div2_list else 0.0,
+    }
+
+
 def plot_training_curves(
     text_ae_history: Dict[str, List[float]],
     vae_history: Dict[str, List[float]],

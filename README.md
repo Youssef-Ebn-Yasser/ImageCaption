@@ -68,18 +68,30 @@ if not os.path.exists(os.path.join(repo_dir, ".git")):
 else:
     subprocess.run(["git", "-C", repo_dir, "pull", "--ff-only"], check=True)
 
-subprocess.run(
+env = os.environ.copy()
+env["PYTHONUNBUFFERED"] = "1"
+proc = subprocess.Popen(
     [
-        sys.executable, "kaggle_run.py",
+        sys.executable, "-u", "kaggle_run.py",
         "--skip-pull",
         "--dataset", "auto",
+        "--arch", "residual",
         "--image-height", "378",
         "--image-width", "500",
-        "--repeats", "100",
+        "--repeats", "147",
     ],
     cwd=repo_dir,
-    check=True,
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    bufsize=1,
 )
+for line in proc.stdout:
+    print(line, end="", flush=True)
+ret = proc.wait()
+if ret != 0:
+    raise RuntimeError(f"kaggle_run.py exited with status {ret}")
 
 for plot in ("training_curves.png", "pixel_decomposition.png", "sample_predictions.png"):
     path = os.path.join(repo_dir, "outputs", plot)
@@ -88,7 +100,7 @@ for plot in ("training_curves.png", "pixel_decomposition.png", "sample_predictio
         display(Image(filename=path))
 ```
 
-*(Add `"--use-skip"` to test U-Net skip connections inside the Conv-VAE.)*
+*(Swap `"--arch", "residual"` to `"--arch", "pixel_conv", "--use-skip"` to run the full conv-decoder ablation.)*
 
 ---
 

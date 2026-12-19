@@ -1,29 +1,62 @@
-"""Models for 3x378x500 Element-Wise Additive/Subtractive Conv-VAE with HuggingFace BERT.
+"""Models for 3x378x500 Element-Wise Additive/Subtractive VAE with HuggingFace BERT.
 
-Exact pipeline:
-    Training:
-        Input : ONLY the normal RGB image X in [-1, 1]^{3 x 378 x 500} (567,000 values)
-        Text  : 5 captions -> HuggingFace BERT -> e_bert [5, 768] (unit-norm per caption)
-        Pack  : Flatten [5, 768] -> 3,840 values, repeat 100 times -> 384,000 values,
-                place into 3-channel tensor E_img [3, 378, 500] (remaining 183,000 = 0)
-        Target: Y_target = X + alpha * E_img   (element-wise addition across 3 channels)
-        Model : ConvVAE(X) -> Y_hat [3, 378, 500]
+Supports two architectures (keeping the EXACT same X + alpha*E_img / (Y_hat - X)/alpha interface!):
+  1. arch="residual" (default):
+       - Encoder: Pretrained ResNet-18 (native 3x378x500 input -> pooled visual features -> mu, logvar -> z)
+       - Decoder: Predicts the periodic (5, 768) BERT residual Δ_bert and packs it into [3, 378, 500]
+                  using the exact repeat_count mapper, outputting:
+                      Y_hat = X + alpha * embed_to_image(Δ_bert)
+       - Eliminates image blur leak (X - X = 0!) and misaligned row-wrapping penalties!
+  2. arch="pixel_conv":
+       - Pure image-to-image Conv2d encoder + Upsample/Conv2d decoder (optional U-Net skips via --use-skip)
+         for head-to-head paper ablation.
 
-    Testing / Reverse Process (ONLY normal image X):
-        1. Y_hat      = ConvVAE(X)
-        2. E_hat      = (Y_hat - X) / alpha            (element-wise subtraction!)
-        3. e_bert_hat = mean over 100 repeats -> [5, 768]
-        4. captions   = BertTextDecoder(e_bert_hat[i]) for i in 0..4
+Reverse process (identical for BOTH architectures, ONLY input image X):
+    1. Y_hat      = model(X)
+    2. E_hat      = (Y_hat - X) / alpha                (element-wise subtraction!)
+    3. e_bert_hat = mean over R repeats -> [5, 768]
+    4. captions   = BertTextDecoder(e_bert_hat[i]) for i in 0..4
 """
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Dict
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torchvision import models
+
+
+def _build_all_permutations(k: int) -> torch.Tensor:
+    return torch.tensor(list(itertools.permutations(range(k))), dtype=torch.long)
+
+
+def match_caption_set(e_hat_unit: torch.Tensor, e_gt_unit: torch.Tensor) -> torch.Tensor:
+    """Exact optimal assignment (Hungarian equivalent) over the K unordered caption slots.
+
+    Args:
+        e_hat_unit: [B, K, D] predicted unit-norm BERT embeddings
+        e_gt_unit : [B, K, D] ground-truth unit-norm BERT embeddings
+    Returns:
+        e_gt_matched: [B, K, D] ground-truth vectors reordered to maximize total cosine similarity.
+    """
+    B, K, D = e_hat_unit.shape
+    if K <= 1 or K > 6:
+        return e_gt_unit
+    with torch.no_grad():
+        perms = _build_all_permutations(K).to(e_hat_unit.device)  # [P, K]
+        # Similarity matrix [B, K_pred, K_gt]
+        sim = torch.bmm(e_hat_unit.float(), e_gt_unit.float().transpose(1, 2))
+        slot_idx = torch.arange(K, device=e_hat_unit.device).unsqueeze(0).expand(perms.shape[0], K)
+        # Scores per permutation: [B, P]
+        perm_scores = sim[:, slot_idx, perms].sum(dim=-1)
+        best_p = perm_scores.argmax(dim=-1)  # [B]
+        best_order = perms[best_p]           # [B, K]
+    gather_idx = best_order.unsqueeze(-1).expand(B, K, D)
+    return torch.gather(e_gt_unit, dim=1, index=gather_idx)
 
 
 class BertTextDecoder(nn.Module):
@@ -35,16 +68,33 @@ class BertTextDecoder(nn.Module):
         embed_dim: int = 768,
         word_embed_dim: int = 256,
         hidden_dim: int = 512,
+        num_layers: int = 2,
         pad_id: int = 0,
         dropout: float = 0.2,
     ):
         super().__init__()
+        self.num_layers = num_layers
+        self.hidden_dim = hidden_dim
         self.embedding = nn.Embedding(vocab_size, word_embed_dim, padding_idx=pad_id)
         self.dropout = nn.Dropout(dropout)
-        self.init_h = nn.Sequential(nn.Linear(embed_dim, hidden_dim), nn.Tanh())
+        self.init_h = nn.Sequential(
+            nn.Linear(embed_dim, hidden_dim * num_layers),
+            nn.Tanh(),
+        )
         self.cond_proj = nn.Linear(embed_dim, word_embed_dim)
-        self.gru = nn.GRU(word_embed_dim * 2, hidden_dim, num_layers=1, batch_first=True)
+        self.gru = nn.GRU(
+            word_embed_dim * 2,
+            hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=(dropout if num_layers > 1 else 0.0),
+        )
         self.out_proj = nn.Linear(hidden_dim, vocab_size)
+
+    def _init_hidden(self, e_bert_unit: torch.Tensor) -> torch.Tensor:
+        B = e_bert_unit.shape[0]
+        h0 = self.init_h(e_bert_unit).view(B, self.num_layers, self.hidden_dim)
+        return h0.permute(1, 0, 2).contiguous()  # [num_layers, B, H]
 
     def forward(
         self,
@@ -53,10 +103,11 @@ class BertTextDecoder(nn.Module):
         emb_noise_std: float = 0.0,
     ) -> torch.Tensor:
         if self.training and emb_noise_std > 0.0:
-            # Small Gaussian denoising helps decode slightly noisy recovered BERT vectors
-            e_bert_unit = F.normalize(e_bert_unit + torch.randn_like(e_bert_unit) * emb_noise_std, p=2, dim=-1)
+            e_bert_unit = F.normalize(
+                e_bert_unit + torch.randn_like(e_bert_unit) * emb_noise_std, p=2, dim=-1
+            )
         B, L = input_ids.shape
-        h0 = self.init_h(e_bert_unit).unsqueeze(0)
+        h0 = self._init_hidden(e_bert_unit)
         cond = self.cond_proj(e_bert_unit).unsqueeze(1).expand(B, L, -1)
         tok_emb = self.dropout(self.embedding(input_ids))
         out, _ = self.gru(torch.cat([tok_emb, cond], dim=-1), h0)
@@ -74,7 +125,7 @@ class BertTextDecoder(nn.Module):
     ) -> torch.Tensor:
         B = e_bert_unit.shape[0]
         device = e_bert_unit.device
-        h = self.init_h(e_bert_unit).unsqueeze(0)
+        h = self._init_hidden(e_bert_unit)
         cond = self.cond_proj(e_bert_unit).unsqueeze(1)
         cur_tok = torch.full((B, 1), bos_id, dtype=torch.long, device=device)
         finished = torch.zeros(B, dtype=torch.bool, device=device)
@@ -118,13 +169,7 @@ def _conv_block(in_ch: int, out_ch: int, stride: int = 1, dropout: float = 0.0) 
 
 
 class FullResAdditiveConvVAE(nn.Module):
-    """Pure image-to-image Conv-VAE for 3x378x500 with (5, 768) BERT embeddings repeated 100 times.
-
-    Exact math:
-        total_elements  = 3 * 378 * 500 = 567,000
-        single_block    = 5 * 768       =   3,840
-        packed_elements = 100 * 3,840   = 384,000  (<= 567,000; remaining 183,000 = 0)
-    """
+    """3x378x500 Element-Wise Additive/Subtractive VAE with (5, 768) BERT repeated R times."""
 
     def __init__(
         self,
@@ -132,15 +177,21 @@ class FullResAdditiveConvVAE(nn.Module):
         image_width: int = 500,
         num_captions: int = 5,
         embed_dim: int = 768,
-        repeat_count: int = 100,
+        repeat_count: int = 147,
         embed_scale: float = 0.5,
         residual_alpha: float = 1.0,
         latent_dim: int = 512,
         base_channels: int = 32,
+        arch: str = "residual",
+        pretrained_encoder: bool = True,
         use_skip_connection: bool = False,
-        dropout: float = 0.1,
+        dropout: float = 0.2,
     ):
         super().__init__()
+        arch = arch.lower()
+        if arch not in ("residual", "pixel_conv"):
+            raise ValueError(f"arch must be 'residual' or 'pixel_conv', got '{arch}'")
+
         total_elements = 3 * image_height * image_width
         single_block = num_captions * embed_dim
         packed_elements = single_block * repeat_count
@@ -150,6 +201,7 @@ class FullResAdditiveConvVAE(nn.Module):
                 f"into 3 x {image_height} x {image_width} = {total_elements}."
             )
 
+        self.arch = arch
         self.image_height = image_height
         self.image_width = image_width
         self.total_elements = total_elements
@@ -164,59 +216,86 @@ class FullResAdditiveConvVAE(nn.Module):
         self.latent_dim = latent_dim
         self.use_skip_connection = use_skip_connection
 
-        # Efficient Conv-VAE sized for 3x378x500 (~12M params, fits easily on Kaggle T4/P100)
-        c1 = base_channels          # 32
-        c2 = base_channels * 2      # 64
-        c3 = base_channels * 4      # 128
-        c4 = base_channels * 8      # 256
-        self.pool_h, self.pool_w = 6, 8
-        self.flat_dim = c4 * self.pool_h * self.pool_w
+        if self.arch == "residual":
+            # Pretrained ResNet-18 accepts exact [B, 3, 378, 500] directly (AdaptiveAvgPool2d)
+            weights = models.ResNet18_Weights.DEFAULT if pretrained_encoder else None
+            try:
+                backbone = models.resnet18(weights=weights)
+            except Exception as exc:
+                print(
+                    f"[VAE] Could not load pretrained resnet18 ({exc}); using random init.",
+                    flush=True,
+                )
+                backbone = models.resnet18(weights=None)
+            feat_dim = backbone.fc.in_features
+            backbone.fc = nn.Identity()
+            self.backbone = backbone
 
-        self.enc1 = _conv_block(3, c1, stride=2)                   # -> [B, 32, 189, 250]
-        self.enc2 = _conv_block(c1, c2, stride=2)                  # -> [B, 64, 95, 125]
-        self.enc3 = _conv_block(c2, c3, stride=2)                  # -> [B, 128, 48, 63]
-        self.enc4 = _conv_block(c3, c4, stride=2, dropout=dropout) # -> [B, 256, 24, 32]
-        self.pool = nn.AdaptiveAvgPool2d((self.pool_h, self.pool_w))
+            self.fc_mu = nn.Linear(feat_dim, latent_dim)
+            self.fc_logvar = nn.Linear(feat_dim, latent_dim)
 
-        self.fc_mu = nn.Linear(self.flat_dim, latent_dim)
-        self.fc_logvar = nn.Linear(self.flat_dim, latent_dim)
-        self.fc_dec = nn.Linear(latent_dim, self.flat_dim)
+            # Periodic residual decoder: predicts [B, 5, 768] BERT unit vectors and packs R times onto X!
+            hidden = max(latent_dim * 2, 1024)
+            self.res_decoder = nn.Sequential(
+                nn.Linear(latent_dim + feat_dim, hidden),
+                nn.LayerNorm(hidden),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden, hidden),
+                nn.LayerNorm(hidden),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden, single_block),
+            )
+        else:
+            # Pure image-to-image Conv-VAE (for ablation comparison)
+            c1, c2, c3, c4 = base_channels, base_channels * 2, base_channels * 4, base_channels * 8
+            self.pool_h, self.pool_w = 6, 8
+            self.flat_dim = c4 * self.pool_h * self.pool_w
 
-        skip_c4 = c4 if use_skip_connection else 0
-        skip_c3 = c3 if use_skip_connection else 0
-        skip_c2 = c2 if use_skip_connection else 0
-        skip_c1 = c1 if use_skip_connection else 0
-        skip_x = 3 if use_skip_connection else 0
+            self.enc1 = _conv_block(3, c1, stride=2)
+            self.enc2 = _conv_block(c1, c2, stride=2)
+            self.enc3 = _conv_block(c2, c3, stride=2)
+            self.enc4 = _conv_block(c3, c4, stride=2, dropout=dropout * 0.5)
+            self.pool = nn.AdaptiveAvgPool2d((self.pool_h, self.pool_w))
 
-        self.dec4 = _conv_block(c4 + skip_c4, c3)
-        self.dec3 = _conv_block(c3 + skip_c3, c2)
-        self.dec2 = _conv_block(c2 + skip_c2, c1)
-        self.dec1 = _conv_block(c1 + skip_c1, c1)
-        self.out_conv = nn.Conv2d(c1 + skip_x, 3, kernel_size=3, stride=1, padding=1)
+            self.fc_mu = nn.Linear(self.flat_dim, latent_dim)
+            self.fc_logvar = nn.Linear(self.flat_dim, latent_dim)
+            self.fc_dec = nn.Linear(latent_dim, self.flat_dim)
+
+            skip_c4 = c4 if use_skip_connection else 0
+            skip_c3 = c3 if use_skip_connection else 0
+            skip_c2 = c2 if use_skip_connection else 0
+            skip_c1 = c1 if use_skip_connection else 0
+            skip_x = 3 if use_skip_connection else 0
+
+            self.dec4 = _conv_block(c4 + skip_c4, c3)
+            self.dec3 = _conv_block(c3 + skip_c3, c2)
+            self.dec2 = _conv_block(c2 + skip_c2, c1)
+            self.dec1 = _conv_block(c1 + skip_c1, c1)
+            self.out_conv = nn.Conv2d(c1 + skip_x, 3, kernel_size=3, stride=1, padding=1)
 
     def embed_to_image(self, e_bert_unit: torch.Tensor) -> torch.Tensor:
-        """Pack [B, 5, 768] unit-norm BERT embeddings repeated 100 times into [B, 3, 378, 500]."""
+        """Pack [B, 5, 768] unit-norm BERT embeddings repeated R times into [B, 3, 378, 500]."""
         B = e_bert_unit.shape[0]
-        scaled = e_bert_unit * self.pixel_norm                       # [B, 5, 768]
-        flat = scaled.reshape(B, self.single_block)                  # [B, 3840]
-        repeated = flat.repeat(1, self.repeat_count)                 # [B, 384000]
+        scaled = e_bert_unit * self.pixel_norm
+        flat = scaled.reshape(B, self.single_block)
+        repeated = flat.repeat(1, self.repeat_count)
         if self.packed_elements < self.total_elements:
             pad_len = self.total_elements - self.packed_elements
             padding = torch.zeros(B, pad_len, device=e_bert_unit.device, dtype=e_bert_unit.dtype)
-            packed = torch.cat([repeated, padding], dim=1)           # [B, 567000]
+            packed = torch.cat([repeated, padding], dim=1)
         else:
             packed = repeated
         return packed.view(B, 3, self.image_height, self.image_width)
 
     def image_to_embed(self, e_img: torch.Tensor) -> torch.Tensor:
-        """Exact inverse: extract [B, 5, 768] by averaging all 100 repeats from [B, 3, 378, 500]."""
+        """Exact inverse: average all R repeats from [B, 3, 378, 500] back to [B, 5, 768]."""
         B = e_img.shape[0]
         flat = e_img.reshape(B, self.total_elements)
-        packed = flat[:, : self.packed_elements]                     # [B, 384000]
+        packed = flat[:, : self.packed_elements]
         repeats = packed.view(B, self.repeat_count, self.num_captions, self.embed_dim)
-        # Averaging 100 copies reduces pixel noise std by sqrt(100) = 10x!
-        recovered = repeats.mean(dim=1) / self.pixel_norm            # [B, 5, 768]
-        return recovered
+        return repeats.mean(dim=1) / self.pixel_norm
 
     def combine(self, x_img: torch.Tensor, e_img: torch.Tensor) -> torch.Tensor:
         """Element-wise addition across all 3 channels: Y_target = X + alpha * E_img."""
@@ -237,18 +316,32 @@ class FullResAdditiveConvVAE(nn.Module):
         logvar_c = torch.clamp(logvar, min=-10.0, max=6.0)
         return -0.5 * torch.sum(1.0 + logvar_c - mu.pow(2) - logvar_c.exp(), dim=-1).mean()
 
-    def encode(self, x_img: torch.Tensor):
+    def _forward_residual(self, x_img: torch.Tensor, sample: bool):
+        feats = self.backbone(x_img)  # [B, 512]
+        mu = self.fc_mu(feats)
+        logvar = self.fc_logvar(feats)
+        z = self.reparameterize(mu, logvar) if sample else mu
+
+        raw_bert = self.res_decoder(torch.cat([z, feats], dim=-1))
+        e_pred_unit = F.normalize(
+            raw_bert.view(x_img.shape[0], self.num_captions, self.embed_dim), p=2, dim=-1
+        )
+        e_img_pred = self.embed_to_image(e_pred_unit)
+        # LITERAL element-wise combined image output!
+        y_hat = self.combine(x_img, e_img_pred)
+        return y_hat, mu, logvar
+
+    def _forward_pixel_conv(self, x_img: torch.Tensor, sample: bool):
         h1 = self.enc1(x_img)
         h2 = self.enc2(h1)
         h3 = self.enc3(h2)
         h4 = self.enc4(h3)
         pooled = self.pool(h4).flatten(1)
-        return self.fc_mu(pooled), self.fc_logvar(pooled), (h1, h2, h3, h4)
+        mu = self.fc_mu(pooled)
+        logvar = self.fc_logvar(pooled)
+        z = self.reparameterize(mu, logvar) if sample else mu
 
-    def decode(self, z: torch.Tensor, skips, x_img: torch.Tensor) -> torch.Tensor:
-        h1, h2, h3, h4 = skips
         h = self.fc_dec(z).view(z.shape[0], -1, self.pool_h, self.pool_w)
-
         h = F.interpolate(h, size=h4.shape[-2:], mode="bilinear", align_corners=False)
         if self.use_skip_connection:
             h = torch.cat([h, h4], dim=1)
@@ -272,15 +365,17 @@ class FullResAdditiveConvVAE(nn.Module):
         h = F.interpolate(h, size=(self.image_height, self.image_width), mode="bilinear", align_corners=False)
         if self.use_skip_connection:
             h = torch.cat([h, x_img], dim=1)
-        return self.out_conv(h)
+        y_hat = self.out_conv(h)
+        return y_hat, mu, logvar
 
     def forward(self, x_img: torch.Tensor, sample: bool = True) -> Dict[str, torch.Tensor]:
         """Forward pass using ONLY the normal image X [B, 3, 378, 500]."""
-        mu, logvar, skips = self.encode(x_img)
-        z = self.reparameterize(mu, logvar) if sample else mu
-        y_hat = self.decode(z, skips, x_img)
+        if self.arch == "residual":
+            y_hat, mu, logvar = self._forward_residual(x_img, sample=sample)
+        else:
+            y_hat, mu, logvar = self._forward_pixel_conv(x_img, sample=sample)
 
-        # Reverse process: subtract X element-wise, then average the 100 repeats -> [B, 5, 768]
+        # EXACT reverse process: subtract X element-wise, then average the R repeats -> [B, 5, 768]
         e_img_hat = self.subtract_image(y_hat, x_img)
         e_bert_hat = self.image_to_embed(e_img_hat)
         e_bert_hat_unit = F.normalize(e_bert_hat, p=2, dim=-1)

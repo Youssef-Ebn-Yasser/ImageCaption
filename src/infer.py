@@ -1,11 +1,4 @@
-"""Inference & reverse-process verification for 3x378x500 Conv-VAE + HuggingFace BERT.
-
-Reverse process for any input image X [3, 378, 500]:
-    1. Y_hat      = ConvVAE(X)
-    2. E_hat      = (Y_hat - X) / alpha            (element-wise subtraction!)
-    3. e_bert_hat = mean over 100 repeats -> [5, 768]
-    4. captions   = BertTextDecoder(e_bert_hat[i]) for i in 0..4
-"""
+"""Inference & reverse-process verification for 3x378x500 Additive/Subtractive VAE + BERT."""
 
 from __future__ import annotations
 
@@ -17,13 +10,14 @@ from typing import Dict, List, Tuple
 
 import torch
 import torch.nn.functional as F
+from tqdm import tqdm
 
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.bert_encoder import HuggingFaceBERTEncoder
 from src.dataset import load_image_tensor
-from src.models import BertTextDecoder, FullResAdditiveConvVAE
+from src.models import BertTextDecoder, FullResAdditiveConvVAE, match_caption_set
 from src.tokenizer import CaptionTokenizer
 from src.utils import get_device, plot_pixel_decomposition, plot_prediction_grid, save_json
 
@@ -42,6 +36,7 @@ def load_bundle(checkpoint_path: str | Path, tokenizer_path: str | Path, device:
         embed_dim=t["embed_dim"],
         word_embed_dim=m["word_embed_dim"],
         hidden_dim=m["text_hidden_dim"],
+        num_layers=m.get("text_num_layers", 2),
         pad_id=tokenizer.pad_id,
         dropout=0.0,
     ).to(device)
@@ -58,6 +53,8 @@ def load_bundle(checkpoint_path: str | Path, tokenizer_path: str | Path, device:
         residual_alpha=m["residual_alpha"],
         latent_dim=m["latent_dim"],
         base_channels=m["base_channels"],
+        arch=m.get("arch", "residual"),
+        pretrained_encoder=False,
         use_skip_connection=m["use_skip_connection"],
         dropout=0.0,
     ).to(device)
@@ -83,11 +80,11 @@ def caption_image(
     bert_encoder: HuggingFaceBERTEncoder | None = None,
 ) -> Tuple[Dict, Dict | None]:
     d = cfg["dataset"]
+    m = cfg["model"]
     x_img = load_image_tensor(
         image_path, image_height=d["image_height"], image_width=d["image_width"]
     ).unsqueeze(0).to(device)
 
-    # Reverse process: ONLY image X -> Y_hat -> (Y_hat - X)/alpha -> average 100 repeats -> [5, 768]
     out = vae.predict(x_img, sample=False)
     e_hat_unit = out["e_bert_hat_unit"][0]  # [5, 768]
 
@@ -100,7 +97,6 @@ def caption_image(
     )
     predicted_captions = [tokenizer.decode(row.cpu().tolist()) for row in gen_ids]
 
-    # Nearest-neighbor retrieval for slot 0 on CPU
     retrieved_caption = ""
     retrieved_sim = 0.0
     if bank_embs.numel() > 0:
@@ -124,9 +120,13 @@ def caption_image(
         result["ground_truth_all_5"] = gt_captions
         if bert_encoder is not None:
             e_gt_unit = bert_encoder.encode_texts(gt_captions, batch_size=len(gt_captions)).to(device)
-            cos_per_cap = F.cosine_similarity(e_hat_unit, e_gt_unit, dim=-1)
+            if m.get("set_matching", True):
+                e_gt_matched = match_caption_set(e_hat_unit.unsqueeze(0), e_gt_unit.unsqueeze(0))[0]
+            else:
+                e_gt_matched = e_gt_unit
+            cos_per_cap = F.cosine_similarity(e_hat_unit, e_gt_matched, dim=-1)
             txt_cos = float(cos_per_cap.mean().item())
-            e_img_gt = vae.embed_to_image(e_gt_unit.unsqueeze(0))
+            e_img_gt = vae.embed_to_image(e_gt_matched.unsqueeze(0))
             y_target = vae.combine(x_img, e_img_gt)
             result["txt_cosine"] = round(txt_cos, 4)
             result["txt_cosine_per_cap"] = [round(float(v), 4) for v in cos_per_cap.cpu()]
@@ -172,8 +172,14 @@ def run_test_visualization(
 
     results: List[Dict] = []
     decomp_items: List[Dict] = []
-    print(f"\n=== Sample Test Predictions ({len(selected)} images, 5 captions each) ===")
-    for item in selected:
+    print(f"\n=== Sample Test Predictions ({len(selected)} images, 5 captions each) ===", flush=True)
+    for item in tqdm(
+        selected,
+        desc="[Step 4/4] Generating prediction plots",
+        file=sys.stdout,
+        dynamic_ncols=True,
+        leave=True,
+    ):
         res, decomp = caption_image(
             image_path=item["image_path"],
             cfg=cfg,
@@ -193,8 +199,10 @@ def run_test_visualization(
             f"\n[{item['image_id']}]\n"
             f"  GT[0]            : {res['ground_truth']}\n"
             f"  Pred[0] ((Ŷ-X)/α): {res['predicted']}\n"
+            f"  Pred[1]          : {res['predicted_all_5'][1]}\n"
             f"  Nearest GT       : {res['retrieved']} (cos={res['retrieved_cosine']:.3f})\n"
-            f"  Avg cos(ê, e_gt) : {res.get('txt_cosine', 0.0):.4f}"
+            f"  Avg cos(ê, e_gt) : {res.get('txt_cosine', 0.0):.4f}",
+            flush=True,
         )
 
     del bert_encoder.model
@@ -204,13 +212,13 @@ def run_test_visualization(
     plot_prediction_grid(results, output_path, cols=2)
     plot_pixel_decomposition(decomp_items, decomp_path)
     save_json({"samples": results}, Path(output_path).with_suffix(".json"))
-    print(f"\n[Saved] Predictions grid : {output_path}")
-    print(f"[Saved] Pixel decomp     : {decomp_path}")
+    print(f"\n[Saved] Predictions grid : {output_path}", flush=True)
+    print(f"[Saved] Pixel decomp     : {decomp_path}", flush=True)
     return results
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Infer 5 captions from a 3x378x500 image via Conv-VAE")
+    parser = argparse.ArgumentParser(description="Infer 5 captions from a 3x378x500 image")
     parser.add_argument("--checkpoint", type=str, default="outputs/bert_pixel_vae.pt")
     parser.add_argument("--tokenizer", type=str, default="outputs/tokenizer.json")
     parser.add_argument("--splits", type=str, default="outputs/splits.json")
@@ -239,7 +247,7 @@ def main() -> None:
             bank_caps=bank_caps,
             device=device,
         )
-        print(json.dumps(res, indent=2))
+        print(json.dumps(res, indent=2), flush=True)
     else:
         run_test_visualization(
             checkpoint_path=args.checkpoint,

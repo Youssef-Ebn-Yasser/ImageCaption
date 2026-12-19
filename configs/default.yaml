@@ -1,4 +1,4 @@
-# ImageCaption: 3x378x500 Element-Wise Additive/Subtractive Conv-VAE + HuggingFace BERT
+# ImageCaption: 3x378x500 Element-Wise Additive/Subtractive VAE + HuggingFace BERT
 
 # Dataset settings
 dataset:
@@ -20,39 +20,43 @@ dataset:
 text_encoder:
   model_name: bert-base-uncased  # Loaded directly from HuggingFace
   embed_dim: 768                 # BERT-base hidden size
-  repeat_count: 100              # Repeat (5, 768) tensor 100 times -> 384,000 values inside 3x378x500 (567,000)
+  repeat_count: 147              # 5 * 768 * 147 = 564,480 / 567,000 (99.6% of 3x378x500)
   batch_size: 128                # Batch size when pre-extracting BERT embeddings
   max_length: 48                 # Max BERT token length
 
 # Model settings
 model:
+  arch: residual              # "residual" (ResNet18 VAE + exact periodic residual head) or "pixel_conv" (full conv decoder)
+  pretrained_encoder: true    # Use pretrained ResNet-18 weights for "residual" arch
+  set_matching: true          # Exact optimal permutation matching (120 perms) across the 5 unordered captions
   embed_scale: 0.5            # Scales unit-norm BERT vec by embed_scale * sqrt(768) to match [-1, 1] pixels
   residual_alpha: 1.0         # Y_target = X + alpha * E_img; recovered E_hat = (Y_hat - X) / alpha
-  latent_dim: 512             # Conv-VAE latent bottleneck dimension Z
-  base_channels: 32           # Channel width: 32 -> 64 -> 128 -> 256 (efficient for 3x378x500)
+  latent_dim: 512             # VAE latent bottleneck dimension Z
+  base_channels: 32           # Used by "pixel_conv" arch (32 -> 64 -> 128 -> 256)
   word_embed_dim: 256
   text_hidden_dim: 512
-  use_skip_connection: false  # Optional U-Net skip connections (false = pure bottleneck Conv-VAE)
+  text_num_layers: 2          # 2-layer GRU for stronger Stage-1 caption fluency
+  use_skip_connection: false  # Used by "pixel_conv" arch (U-Net skip connections)
   dropout: 0.2
 
-# Stage 1: BERT-Embedding -> Text Decoder training (learns to turn recovered 768-d BERT vec back into text)
+# Stage 1: BERT-Embedding -> Text Decoder training
 text_decoder:
   epochs: 20
   batch_size: 128
   lr: 1.5e-3
   weight_decay: 1.0e-4
 
-# Stage 2: Image-to-Image Conv-VAE training (X[3x378x500] -> Y_hat ≈ X + alpha * E_img)
+# Stage 2: 3x378x500 Additive/Subtractive VAE training (X -> Y_hat ≈ X + alpha * E_img)
 vae:
   epochs: 25
-  batch_size: 16              # Comfortable for 3x378x500 on Kaggle T4/P100 GPU
+  batch_size: 32              # Fast with ResNet18 residual arch + AMP on Kaggle T4/P100
   lr: 5.0e-4
   weight_decay: 1.0e-4
-  recon_weight: 10.0          # Weight on element-wise pixel MSE(Y_hat, X + alpha * E_img)
-  cosine_weight: 5.0          # Weight on 1 - cos(unmap((Y_hat - X)/alpha), E_bert)
-  kl_weight: 0.0002           # Beta in beta-VAE
-  kl_warmup_epochs: 8         # Linear KL warmup
-  use_amp: true               # Mixed precision on CUDA for faster 378x500 training
+  recon_weight: 2.0           # Weight on element-wise pixel MSE(Y_hat, X + alpha * E_img)
+  cosine_weight: 10.0         # Weight on 1 - cos(unmap((Y_hat - X)/alpha), E_bert)
+  kl_weight: 0.001            # Beta in beta-VAE
+  kl_warmup_epochs: 5         # Linear KL warmup
+  use_amp: true               # Mixed precision on CUDA
 
 # General runtime settings
 runtime:

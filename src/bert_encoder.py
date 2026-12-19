@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from pathlib import Path
 from typing import Dict, List, Sequence
 
@@ -28,7 +29,7 @@ class HuggingFaceBERTEncoder:
         self.max_length = max_length
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        print(f"[BERT] Loading HuggingFace model '{model_name}'...")
+        print(f"[BERT] Loading HuggingFace model '{model_name}'...", flush=True)
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.model = AutoModel.from_pretrained(model_name).to(self.device)
         self.model.eval()
@@ -40,8 +41,10 @@ class HuggingFaceBERTEncoder:
         chunks: List[torch.Tensor] = []
         for start in tqdm(
             range(0, len(texts), batch_size),
-            desc="Extracting BERT embeddings",
-            leave=False,
+            desc="[Step 1/4] Extracting BERT embeddings",
+            file=sys.stdout,
+            dynamic_ncols=True,
+            leave=True,
         ):
             batch = list(texts[start : start + batch_size])
             enc = self.tokenizer(

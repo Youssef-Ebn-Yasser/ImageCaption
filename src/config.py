@@ -30,19 +30,23 @@ class DatasetConfig:
 class TextEncoderConfig:
     model_name: str = "bert-base-uncased"
     embed_dim: int = 768
-    repeat_count: int = 100
+    repeat_count: int = 147
     batch_size: int = 128
     max_length: int = 48
 
 
 @dataclass
 class ModelConfig:
+    arch: str = "residual"
+    pretrained_encoder: bool = True
+    set_matching: bool = True
     embed_scale: float = 0.5
     residual_alpha: float = 1.0
     latent_dim: int = 512
     base_channels: int = 32
     word_embed_dim: int = 256
     text_hidden_dim: int = 512
+    text_num_layers: int = 2
     use_skip_connection: bool = False
     dropout: float = 0.2
 
@@ -58,13 +62,13 @@ class TextDecoderConfig:
 @dataclass
 class VAEConfig:
     epochs: int = 25
-    batch_size: int = 16
+    batch_size: int = 32
     lr: float = 5.0e-4
     weight_decay: float = 1.0e-4
-    recon_weight: float = 10.0
-    cosine_weight: float = 5.0
-    kl_weight: float = 0.0002
-    kl_warmup_epochs: int = 8
+    recon_weight: float = 2.0
+    cosine_weight: float = 10.0
+    kl_weight: float = 0.001
+    kl_warmup_epochs: int = 5
     use_amp: bool = True
 
 

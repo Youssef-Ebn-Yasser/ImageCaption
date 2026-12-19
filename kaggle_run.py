@@ -1,4 +1,4 @@
-"""One-cell Kaggle runner: clone/pull the repo and train the 3x378x500 BERT Conv-VAE."""
+"""One-cell Kaggle runner: clone/pull the repo and train the 3x378x500 BERT Additive/Subtractive VAE."""
 
 from __future__ import annotations
 
@@ -13,38 +13,42 @@ REPO_DIR = Path("ImageCaption")
 
 
 def run_cmd(cmd: list[str], cwd: Path | None = None) -> None:
-    print(f"$ {' '.join(cmd)}")
-    subprocess.run(cmd, cwd=cwd, check=True)
+    print(f"$ {' '.join(cmd)}", flush=True)
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
 def ensure_repo(repo_url: str, target_dir: Path) -> Path:
     if (Path.cwd() / "src" / "train.py").exists():
-        print(f"[Repo] Running inside existing repo: {Path.cwd()}")
+        print(f"[Repo] Running inside existing repo: {Path.cwd()}", flush=True)
         return Path.cwd()
     if (target_dir / ".git").exists():
-        print(f"[Repo] Pulling latest updates in {target_dir}...")
+        print(f"[Repo] Pulling latest updates in {target_dir}...", flush=True)
         run_cmd(["git", "pull", "--ff-only"], cwd=target_dir)
     else:
-        print(f"[Repo] Cloning {repo_url}...")
+        print(f"[Repo] Cloning {repo_url}...", flush=True)
         run_cmd(["git", "clone", repo_url, str(target_dir)])
     return target_dir.resolve()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Pull repo and run 3x378x500 Conv-VAE + HuggingFace BERT on Kaggle"
+        description="Pull repo and run 3x378x500 Additive/Subtractive VAE + HuggingFace BERT on Kaggle"
     )
     parser.add_argument("--dataset", type=str, default="auto", choices=["auto", "flickr8k", "demo"])
+    parser.add_argument("--arch", type=str, default="residual", choices=["residual", "pixel_conv"])
     parser.add_argument("--bert-model", type=str, default="bert-base-uncased")
     parser.add_argument("--image-height", type=int, default=378)
     parser.add_argument("--image-width", type=int, default=500)
-    parser.add_argument("--repeats", type=int, default=100)
+    parser.add_argument("--repeats", type=int, default=147)
     parser.add_argument("--alpha", type=float, default=1.0)
     parser.add_argument("--text-epochs", type=int, default=20)
     parser.add_argument("--vae-epochs", type=int, default=25)
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--max-samples", type=int, default=0)
     parser.add_argument("--use-skip", action="store_true")
+    parser.add_argument("--no-set-matching", action="store_true")
     parser.add_argument("--skip-pull", action="store_true")
     args = parser.parse_args()
 
@@ -60,9 +64,11 @@ def main() -> None:
 
     cmd = [
         sys.executable,
+        "-u",
         "src/train.py",
         "--config", "configs/default.yaml",
         "--dataset", args.dataset,
+        "--arch", args.arch,
         "--bert-model", args.bert_model,
         "--image-height", str(args.image_height),
         "--image-width", str(args.image_width),
@@ -75,6 +81,8 @@ def main() -> None:
     ]
     if args.use_skip:
         cmd.append("--use-skip")
+    if args.no_set_matching:
+        cmd.append("--no-set-matching")
 
     run_cmd(cmd)
 
@@ -84,7 +92,7 @@ def main() -> None:
         for img_name in ("training_curves.png", "pixel_decomposition.png", "sample_predictions.png"):
             img_path = Path("outputs") / img_name
             if img_path.exists():
-                print(f"\n--- {img_name} ---")
+                print(f"\n--- {img_name} ---", flush=True)
                 display(Image(filename=str(img_path)))
     except Exception:
         pass
