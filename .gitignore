@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Jupyter / Kaggle
+.ipynb_checkpoints/
+kaggle.json
+
+# Data & Training Outputs
+data/
+datasets/
+outputs/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.h5
+
+# Logs & OS
+logs/
+runs/
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
