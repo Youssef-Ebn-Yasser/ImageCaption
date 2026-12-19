@@ -132,6 +132,84 @@ def compute_diversity_metrics(caption_sets: Sequence[Sequence[Sequence[str]]]) -
     }
 
 
+def compute_cider_d(
+    references_list: Sequence[Sequence[Sequence[str]]],
+    hypotheses: Sequence[Sequence[str]],
+    max_n: int = 4,
+    sigma: float = 6.0,
+) -> float:
+    """Compute corpus CIDEr-D (Vedantam et al., CVPR 2015) in pure Python (no Java/NLTK).
+
+    Returns standard pycocoevalcap decimal scale (e.g., 0.30 - 1.50; multiply by 100 for MS COCO
+    leaderboard notation like 144.5).
+    """
+    n_imgs = len(references_list)
+    if n_imgs == 0:
+        return 0.0
+
+    # Document frequency per n-gram across images (each image counts once per n-gram)
+    doc_freq: List[Counter] = [Counter() for _ in range(max_n)]
+    ref_counts_all: List[List[List[Counter]]] = []
+    for refs in references_list:
+        per_ref_n: List[List[Counter]] = []
+        seen_per_n: List[set] = [set() for _ in range(max_n)]
+        for ref in refs:
+            counts_n = [_ngram_counts(ref, n) for n in range(1, max_n + 1)]
+            per_ref_n.append(counts_n)
+            for idx in range(max_n):
+                seen_per_n[idx].update(counts_n[idx].keys())
+        for idx in range(max_n):
+            for ng in seen_per_n[idx]:
+                doc_freq[idx][ng] += 1
+        ref_counts_all.append(per_ref_n)
+
+    ref_log_n = math.log(max(float(n_imgs), 1.0))
+
+    def _to_tfidf_vec(counts: Counter, n_idx: int) -> Tuple[Dict, float]:
+        total = max(float(sum(counts.values())), 1.0)
+        vec: Dict = {}
+        norm_sq = 0.0
+        for ng, cnt in counts.items():
+            df = max(float(doc_freq[n_idx].get(ng, 0)), 1.0)
+            idf = ref_log_n - math.log(df) if ref_log_n > math.log(df) else 0.0
+            val = (cnt / total) * idf
+            vec[ng] = val
+            norm_sq += val * val
+        return vec, math.sqrt(norm_sq)
+
+    scores: List[float] = []
+    for refs, per_ref_n, hyp in zip(references_list, ref_counts_all, hypotheses):
+        if not refs:
+            scores.append(0.0)
+            continue
+        hyp_len = len(hyp)
+        hyp_counts_n = [_ngram_counts(hyp, n) for n in range(1, max_n + 1)]
+
+        n_scores: List[float] = []
+        for n_idx in range(max_n):
+            vec_h, norm_h = _to_tfidf_vec(hyp_counts_n[n_idx], n_idx)
+            ref_sim_sum = 0.0
+            for ref, ref_counts_n in zip(refs, per_ref_n):
+                vec_r, norm_r = _to_tfidf_vec(ref_counts_n[n_idx], n_idx)
+                if norm_h > 0.0 and norm_r > 0.0:
+                    dot = 0.0
+                    for ng, vh in vec_h.items():
+                        vr = vec_r.get(ng)
+                        if vr is not None:
+                            dot += min(vh, vr) * vr
+                    sim = dot / (norm_h * norm_r)
+                else:
+                    sim = 0.0
+                delta = float(hyp_len - len(ref))
+                sim *= math.exp(-(delta * delta) / (2.0 * sigma * sigma))
+                ref_sim_sum += sim
+            n_scores.append(ref_sim_sum / max(len(refs), 1))
+        scores.append(sum(n_scores) / max_n)
+
+    # Standard CIDEr-D scaling factor is 10.0
+    return float(10.0 * (sum(scores) / n_imgs))
+
+
 def plot_training_curves(
     text_ae_history: Dict[str, List[float]],
     vae_history: Dict[str, List[float]],
@@ -195,16 +273,18 @@ def plot_training_curves(
     ax.grid(True, alpha=0.3)
     ax.legend()
 
-    # 4. Validation BLEU Scores
+    # 4. Validation BLEU & CIDEr Scores
     ax = axes[1, 1]
     if vae_history.get("val_bleu1"):
         epochs = range(1, len(vae_history["val_bleu1"]) + 1)
         ax.plot(epochs, vae_history["val_bleu1"], label="BLEU-1", lw=2, color="#264653")
         ax.plot(epochs, vae_history["val_bleu4"], label="BLEU-4", lw=2, color="#f4a261")
-    ax.set_title("Validation Caption Quality (Greedy Decode)")
+        if vae_history.get("val_cider"):
+            ax.plot(epochs, vae_history["val_cider"], label="CIDEr-D", lw=2, color="#9b2226", linestyle="-.")
+    ax.set_title("Validation Caption Quality (BLEU & CIDEr-D)")
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Score")
-    ax.set_ylim(0.0, 1.05)
+    ax.set_ylim(0.0, max(1.05, max(vae_history.get("val_cider", [0.0])) * 1.15))
     ax.grid(True, alpha=0.3)
     ax.legend()
 

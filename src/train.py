@@ -36,6 +36,7 @@ from src.dataset import (
 from src.models import BertTextDecoder, FullResAdditiveConvVAE, match_caption_set
 from src.tokenizer import CaptionTokenizer, clean_and_tokenize
 from src.utils import (
+    compute_cider_d,
     compute_corpus_bleu,
     compute_diversity_metrics,
     ensure_dir,
@@ -239,12 +240,14 @@ def evaluate_oracle_bert(
             ref_tokens_list.append([clean_and_tokenize(c) for c in it["captions"]])
 
     bleu = compute_corpus_bleu(ref_tokens_list, hyp_tokens, max_n=4)
+    cider = compute_cider_d(ref_tokens_list, hyp_tokens)
     print(
         f"  [Oracle BERT Ceiling] (perfect cos=1.000) | "
-        f"BLEU-1={bleu['bleu_1']:.4f} | BLEU-4={bleu['bleu_4']:.4f}",
+        f"BLEU-1={bleu['bleu_1']:.4f} | BLEU-4={bleu['bleu_4']:.4f} | "
+        f"CIDEr={cider:.4f} ({cider * 100:.1f})",
         flush=True,
     )
-    return bleu
+    return {**bleu, "cider": cider, "cider_100": cider * 100.0}
 
 
 @torch.no_grad()
@@ -323,6 +326,7 @@ def evaluate_vae(
             div_sets.append(decoded_slots)
 
     bleu = compute_corpus_bleu(ref_tokens_list, hyp_tokens, max_n=4)
+    cider = compute_cider_d(ref_tokens_list, hyp_tokens)
     div = compute_diversity_metrics(div_sets)
     return {
         "val_recon": total_recon / max(n_batches, 1),
@@ -331,6 +335,8 @@ def evaluate_vae(
         "val_comb_cosine": total_comb_cos / max(n_batches, 1),
         "val_bleu1": bleu["bleu_1"],
         "val_bleu4": bleu["bleu_4"],
+        "val_cider": cider,
+        "val_cider_100": cider * 100.0,
         "div_1": div["div_1"],
         "div_2": div["div_2"],
     }
@@ -373,6 +379,8 @@ def train_vae(
         "val_comb_cosine": [],
         "val_bleu1": [],
         "val_bleu4": [],
+        "val_cider": [],
+        "val_cider_100": [],
         "div_1": [],
         "div_2": [],
     }
@@ -470,6 +478,7 @@ def train_vae(
             f"cos(ê,e)={val_metrics['val_txt_cosine']:.4f} | "
             f"cos(Ŷ,Y)={val_metrics['val_comb_cosine']:.4f} | "
             f"BLEU-1={val_metrics['val_bleu1']:.4f} | BLEU-4={val_metrics['val_bleu4']:.4f} | "
+            f"CIDEr={val_metrics['val_cider']:.4f} ({val_metrics['val_cider_100']:.1f}) | "
             f"Div-1={val_metrics['div_1']:.3f}",
             flush=True,
         )
@@ -638,13 +647,15 @@ def main() -> None:
     )
     print(
         "\n=== Test Set Results (X[3x378x500] -> VAE -> Ŷ -> (Ŷ-X)/α -> avgR -> 5x768 -> Text) ===\n"
-        f"  Oracle BERT Ceiling   : BLEU-1={oracle_bleu['bleu_1']:.4f} | BLEU-4={oracle_bleu['bleu_4']:.4f}\n"
+        f"  Oracle BERT Ceiling   : BLEU-1={oracle_bleu['bleu_1']:.4f} | BLEU-4={oracle_bleu['bleu_4']:.4f} | "
+        f"CIDEr={oracle_bleu['cider']:.4f} ({oracle_bleu['cider_100']:.1f})\n"
         f"  Pixel MSE (Ŷ vs X+αE) : {test_metrics['val_recon']:.5f}\n"
         f"  Residual MSE (Ê vs E) : {test_metrics['val_residual_mse']:.5f}\n"
         f"  cos(Ŷ, X + αE)        : {test_metrics['val_comb_cosine']:.4f}\n"
         f"  cos(ê, e_bert)        : {test_metrics['val_txt_cosine']:.4f}  (after subtracting X!)\n"
         f"  BLEU-1                : {test_metrics['val_bleu1']:.4f}\n"
         f"  BLEU-4                : {test_metrics['val_bleu4']:.4f}\n"
+        f"  CIDEr-D               : {test_metrics['val_cider']:.4f} ({test_metrics['val_cider_100']:.1f} on ×100 scale)\n"
         f"  Diversity (5 slots)   : Div-1={test_metrics['div_1']:.4f} | Div-2={test_metrics['div_2']:.4f}",
         flush=True,
     )
