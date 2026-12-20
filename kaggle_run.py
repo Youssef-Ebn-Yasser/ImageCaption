@@ -1,4 +1,4 @@
-"""One-cell Kaggle runner: clone/pull the repo and train the 3x378x500 BERT Additive/Subtractive VAE."""
+"""One-cell Kaggle runner: clone/pull repo and run v3 training, noise study, or full ablations."""
 
 from __future__ import annotations
 
@@ -33,74 +33,75 @@ def ensure_repo(repo_url: str, target_dir: Path) -> Path:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Pull repo and run 3x378x500 Additive/Subtractive VAE + HuggingFace BERT on Kaggle"
-    )
-    parser.add_argument("--dataset", type=str, default="auto", choices=["auto", "flickr8k", "demo"])
-    parser.add_argument("--arch", type=str, default="residual", choices=["residual", "pixel_conv"])
-    parser.add_argument("--backbone", type=str, default="resnet50", choices=["resnet50", "resnet18"])
-    parser.add_argument("--bert-model", type=str, default="bert-base-uncased")
-    parser.add_argument("--image-height", type=int, default=378)
-    parser.add_argument("--image-width", type=int, default=500)
-    parser.add_argument("--repeats", type=int, default=147)
-    parser.add_argument("--alpha", type=float, default=1.0)
-    parser.add_argument("--text-epochs", type=int, default=30)
-    parser.add_argument("--vae-epochs", type=int, default=25)
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--beam-size", type=int, default=3)
-    parser.add_argument("--max-samples", type=int, default=0)
-    parser.add_argument("--use-skip", action="store_true")
-    parser.add_argument("--no-set-matching", action="store_true")
-    parser.add_argument("--no-centering", action="store_true")
-    parser.add_argument("--skip-pull", action="store_true")
-    args = parser.parse_args()
+    p = argparse.ArgumentParser(description="Kaggle runner for v3 Additive/Subtractive VAE")
+    p.add_argument("--dataset", type=str, default="auto", choices=["auto", "flickr8k", "flickr30k", "coco", "demo"])
+    p.add_argument("--arch", type=str, default="residual", choices=["residual", "direct", "pixel_conv"])
+    p.add_argument("--backbone", type=str, default="clip_vit_l14", choices=["clip_vit_l14", "dinov2_b", "resnet50", "resnet18"])
+    p.add_argument("--repeats", type=int, default=147)
+    p.add_argument("--alpha", type=float, default=1.0)
+    p.add_argument("--vae-epochs", type=int, default=15)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--grad-accum", type=int, default=1)
+    p.add_argument("--beam-size", type=int, default=5)
+    p.add_argument("--seeds", type=str, default="")
+    p.add_argument("--max-samples", type=int, default=0)
+    p.add_argument("--run-noise-exp", action="store_true")
+    p.add_argument("--run-ablations", action="store_true")
+    p.add_argument("--include-sweep", action="store_true")
+    p.add_argument("--skip-pull", action="store_true")
+    args = p.parse_args()
 
     work_dir = Path.cwd() if args.skip_pull else ensure_repo(REPO_URL, REPO_DIR)
     os.chdir(work_dir)
 
+    # Ensure required packages (including pycocoevalcap) are installed
     try:
-        import transformers  # noqa: F401
-        import yaml  # noqa: F401
-        import kagglehub  # noqa: F401
+        import transformers, yaml, kagglehub, pycocoevalcap  # noqa: F401
     except ImportError:
         run_cmd([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"])
 
-    cmd = [
-        sys.executable,
-        "-u",
-        "src/train.py",
-        "--config", "configs/default.yaml",
-        "--dataset", args.dataset,
-        "--arch", args.arch,
-        "--backbone", args.backbone,
-        "--bert-model", args.bert_model,
-        "--image-height", str(args.image_height),
-        "--image-width", str(args.image_width),
-        "--repeats", str(args.repeats),
-        "--alpha", str(args.alpha),
-        "--text-epochs", str(args.text_epochs),
-        "--vae-epochs", str(args.vae_epochs),
-        "--batch-size", str(args.batch_size),
-        "--beam-size", str(args.beam_size),
-        "--max-samples", str(args.max_samples),
-    ]
-    if args.use_skip:
-        cmd.append("--use-skip")
-    if args.no_set_matching:
-        cmd.append("--no-set-matching")
-    if args.no_centering:
-        cmd.append("--no-centering")
+    if args.run_ablations:
+        cmd = [
+            sys.executable, "-u", "src/ablations.py",
+            "--config", "configs/default.yaml",
+            "--dataset", args.dataset,
+            "--backbone", args.backbone,
+            "--vae-epochs", str(args.vae_epochs),
+            "--batch-size", str(args.batch_size),
+            "--max-samples", str(args.max_samples),
+        ]
+        if args.include_sweep:
+            cmd.append("--include-sweep")
+    else:
+        cmd = [
+            sys.executable, "-u", "src/train.py",
+            "--config", "configs/default.yaml",
+            "--dataset", args.dataset,
+            "--arch", args.arch,
+            "--backbone", args.backbone,
+            "--repeats", str(args.repeats),
+            "--alpha", str(args.alpha),
+            "--vae-epochs", str(args.vae_epochs),
+            "--batch-size", str(args.batch_size),
+            "--grad-accum", str(args.grad_accum),
+            "--beam-size", str(args.beam_size),
+            "--max-samples", str(args.max_samples),
+        ]
+        if args.seeds:
+            cmd.extend(["--seeds", args.seeds])
+        if args.run_noise_exp:
+            cmd.append("--run-noise-exp")
 
     run_cmd(cmd)
 
     try:
         from IPython.display import Image, display
 
-        for img_name in ("training_curves.png", "pixel_decomposition.png", "sample_predictions.png"):
-            img_path = Path("outputs") / img_name
-            if img_path.exists():
-                print(f"\n--- {img_name} ---", flush=True)
-                display(Image(filename=str(img_path)))
+        for name in ("training_curves.png", "noise_robustness.png", "pixel_decomposition.png", "sample_predictions.png"):
+            path = Path("outputs") / name
+            if path.exists():
+                print(f"\n--- {name} ---", flush=True)
+                display(Image(filename=str(path)))
     except Exception:
         pass
 

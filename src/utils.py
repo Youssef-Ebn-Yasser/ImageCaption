@@ -210,6 +210,155 @@ def compute_cider_d(
     return float(10.0 * (sum(scores) / n_imgs))
 
 
+def compute_pycocoevalcap_metrics(
+    references_str_list: Sequence[Sequence[str]],
+    hypotheses_str_list: Sequence[str],
+) -> Dict[str, float]:
+    """Evaluate using standard pycocoevalcap (PTBTokenizer + BLEU-1..4, METEOR, ROUGE-L, CIDEr, SPICE).
+
+    Gracefully falls back per-metric (e.g., if Java is missing for METEOR/SPICE) and reports
+    exactly which evaluator ran.
+    """
+    metrics: Dict[str, float] = {}
+    gts = {i: [{"caption": c} for c in refs] for i, refs in enumerate(references_str_list)}
+    res = {i: [{"caption": h}] for i, h in enumerate(hypotheses_str_list)}
+
+    try:
+        from pycocoevalcap.tokenizer.ptbtokenizer import PTBTokenizer
+        from pycocoevalcap.bleu.bleu import Bleu
+        from pycocoevalcap.rouge.rouge import Rouge
+        from pycocoevalcap.cider.cider import Cider
+
+        tokenizer = PTBTokenizer()
+        gts_tok = tokenizer.tokenize(gts)
+        res_tok = tokenizer.tokenize(res)
+
+        bleu_scores, _ = Bleu(4).compute_score(gts_tok, res_tok)
+        for k in range(4):
+            metrics[f"bleu_{k + 1}"] = float(bleu_scores[k])
+
+        rouge_score, _ = Rouge().compute_score(gts_tok, res_tok)
+        metrics["rouge_l"] = float(rouge_score)
+
+        cider_score, _ = Cider().compute_score(gts_tok, res_tok)
+        metrics["cider"] = float(cider_score)
+        metrics["cider_100"] = float(cider_score * 100.0)
+        metrics["evaluator"] = "pycocoevalcap"
+
+        try:
+            from pycocoevalcap.meteor.meteor import Meteor
+
+            meteor_score, _ = Meteor().compute_score(gts_tok, res_tok)
+            metrics["meteor"] = float(meteor_score)
+        except Exception:
+            pass
+
+        try:
+            from pycocoevalcap.spice.spice import Spice
+
+            spice_score, _ = Spice().compute_score(gts_tok, res_tok)
+            metrics["spice"] = float(spice_score)
+        except Exception:
+            pass
+        return metrics
+    except Exception:
+        # Pure-Python fallback sanity metrics
+        from src.tokenizer import clean_and_tokenize
+
+        ref_toks = [[clean_and_tokenize(c) for c in refs] for refs in references_str_list]
+        hyp_toks = [clean_and_tokenize(h) for h in hypotheses_str_list]
+        bleu = compute_corpus_bleu(ref_toks, hyp_toks, max_n=4)
+        cider = compute_cider_d(ref_toks, hyp_toks)
+        metrics.update(bleu)
+        metrics["cider"] = float(cider)
+        metrics["cider_100"] = float(cider * 100.0)
+        metrics["evaluator"] = "builtin_fallback"
+        return metrics
+
+
+def select_mbr_consensus_caption(slot_captions: Sequence[str]) -> Tuple[int, str]:
+    """Minimum Bayes Risk (MBR) consensus slot selection across K predicted slot captions.
+
+    Selects the caption with highest mean pairwise unigram/bigram F1 + CIDEr-like agreement
+    against the other K-1 slots.
+    """
+    from src.tokenizer import clean_and_tokenize
+
+    if len(slot_captions) <= 1:
+        return 0, slot_captions[0] if slot_captions else ""
+
+    toks_list = [clean_and_tokenize(c) for c in slot_captions]
+    best_idx = 0
+    best_score = -1.0
+    for i, hi in enumerate(toks_list):
+        if not hi:
+            continue
+        score_sum = 0.0
+        for j, rj in enumerate(toks_list):
+            if i == j or not rj:
+                continue
+            # Fast smoothed pairwise BLEU-4 proxy agreement between slot i and slot j
+            pair_b = compute_corpus_bleu([[rj]], [hi], max_n=4)
+            score_sum += 0.5 * pair_b["bleu_1"] + 0.5 * pair_b["bleu_4"]
+        avg_score = score_sum / max(len(toks_list) - 1, 1)
+        if avg_score > best_score:
+            best_score = avg_score
+            best_idx = i
+    return best_idx, slot_captions[best_idx]
+
+
+def plot_noise_robustness(
+    results: Dict,
+    save_path: str | Path,
+) -> None:
+    """Plot CIDEr-D vs repeat count R across Gaussian noise levels injected into Y_hat."""
+    fig, ax = plt.subplots(figsize=(8.5, 5.5))
+    r_values = results["repeat_counts"]
+    curves = results["curves"]
+
+    for std_str, scores in curves.items():
+        ax.plot(r_values, scores, marker="o", lw=2.2, label=f"noise std = {std_str}")
+
+    ax.set_title(
+        "Repeat-Averaging Robustness: CIDEr-D vs. Repeat Count R\n(Noise injected into Ŷ BEFORE subtracting X)",
+        fontsize=12.5,
+        fontweight="bold",
+    )
+    ax.set_xlabel("Repeat Count R")
+    ax.set_ylabel("CIDEr-D (×100)")
+    ax.set_xticks(r_values)
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    plt.tight_layout()
+    ensure_dir(Path(save_path).parent)
+    plt.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def format_ablation_latex(rows: Sequence[Dict], caption: str = "Ablation results.") -> str:
+    """Format ablation results as a Q1-ready booktabs LaTeX table."""
+    lines = [
+        r"\begin{table}[t]",
+        r"\centering",
+        rf"\caption{{{caption}}}",
+        r"\begin{tabular}{lccccccc}",
+        r"\toprule",
+        r"Variant & B-1 & B-4 & M & R-L & CIDEr & SPICE & $\cos(\hat{e}, e)$ \\",
+        r"\midrule",
+    ]
+    for r in rows:
+        def _fmt(key: str, scale: float = 100.0, decimals: int = 1) -> str:
+            val = r.get(key)
+            return f"{val * scale:.{decimals}f}" if isinstance(val, (int, float)) else "--"
+        name = str(r["name"]).replace("_", r"\_")
+        lines.append(
+            f"{name} & {_fmt('bleu_1')} & {_fmt('bleu_4')} & {_fmt('meteor')} & "
+            f"{_fmt('rouge_l')} & {_fmt('cider')} & {_fmt('spice')} & {_fmt('txt_cosine', 1.0, 3)} \\\\"
+        )
+    lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}"])
+    return "\n".join(lines)
+
+
 def plot_training_curves(
     text_ae_history: Dict[str, List[float]],
     vae_history: Dict[str, List[float]],

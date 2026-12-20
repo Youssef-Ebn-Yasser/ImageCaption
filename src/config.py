@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import yaml
 
@@ -13,6 +13,8 @@ import yaml
 class DatasetConfig:
     name: str = "auto"
     data_dir: str = ""
+    split_mode: str = "karpathy"
+    karpathy_json: str = ""
     auto_download: bool = True
     val_ratio: float = 0.1
     test_ratio: float = 0.1
@@ -39,8 +41,12 @@ class TextEncoderConfig:
 @dataclass
 class ModelConfig:
     arch: str = "residual"
-    backbone: str = "resnet50"
+    backbone: str = "clip_vit_l14"
     pretrained_encoder: bool = True
+    use_slot_decoder: bool = True
+    slot_num_layers: int = 2
+    slot_num_heads: int = 8
+    slot_dim: int = 768
     set_matching: bool = True
     embed_scale: float = 0.5
     residual_alpha: float = 1.0
@@ -64,19 +70,38 @@ class TextDecoderConfig:
 
 @dataclass
 class VAEConfig:
-    epochs: int = 25
+    epochs: int = 15
     batch_size: int = 32
+    grad_accum_steps: int = 1
     lr: float = 3.0e-4
-    backbone_lr_scale: float = 0.2
-    weight_decay: float = 1.0e-4
+    backbone_lr: float = 1.0e-5
+    layer_lr_decay: float = 0.85
+    freeze_backbone_epochs: int = 3
+    weight_decay: float = 0.05
     recon_weight: float = 1.5
     cosine_weight: float = 8.0
     contrastive_weight: float = 1.0
     contrastive_temp: float = 0.07
+    use_memory_queue: bool = True
+    queue_size: int = 4096
     caption_ce_weight: float = 0.8
-    kl_weight: float = 0.001
+    kl_weight: float = 0.0005
     kl_warmup_epochs: int = 5
+    use_augmentation: bool = True
+    use_ema: bool = True
+    ema_decay: float = 0.999
+    noise_aug_std: float = 0.0
     use_amp: bool = True
+
+
+@dataclass
+class Stage3Config:
+    enabled: bool = True
+    epochs: int = 6
+    lr: float = 2.0e-4
+    mix_ratio: float = 0.5
+    joint_epochs: int = 2
+    joint_lr: float = 1.0e-5
 
 
 @dataclass
@@ -86,7 +111,14 @@ class RuntimeConfig:
     device: str = "auto"
     output_dir: str = "outputs"
     num_vis_samples: int = 6
-    beam_size: int = 3
+    beam_size: int = 5
+    length_penalty: float = 0.7
+    tune_length_penalty: bool = True
+    length_penalty_grid: List[float] = field(default_factory=lambda: [0.5, 0.7, 1.0, 1.2])
+    use_reranking: bool = True
+    rerank_top_n: int = 5
+    use_mbr: bool = True
+    use_pycocoevalcap: bool = True
 
 
 @dataclass
@@ -96,6 +128,7 @@ class ProjectConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     text_decoder: TextDecoderConfig = field(default_factory=TextDecoderConfig)
     vae: VAEConfig = field(default_factory=VAEConfig)
+    stage3: Stage3Config = field(default_factory=Stage3Config)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -105,6 +138,7 @@ class ProjectConfig:
             "model": vars(self.model),
             "text_decoder": vars(self.text_decoder),
             "vae": vars(self.vae),
+            "stage3": vars(self.stage3),
             "runtime": vars(self.runtime),
         }
 
@@ -135,6 +169,7 @@ def load_config(path: str | Path | None = None) -> ProjectConfig:
         "model": cfg.model,
         "text_decoder": cfg.text_decoder,
         "vae": cfg.vae,
+        "stage3": cfg.stage3,
         "runtime": cfg.runtime,
     }
     for section_name, section_obj in section_map.items():

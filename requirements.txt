@@ -7,3 +7,4 @@ matplotlib>=3.7.0
 PyYAML>=6.0
 tqdm>=4.65.0
 kagglehub>=0.2.0
+pycocoevalcap>=1.2

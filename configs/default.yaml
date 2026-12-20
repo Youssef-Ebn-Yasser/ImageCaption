@@ -1,17 +1,19 @@
-# ImageCaption: 3x378x500 Element-Wise Additive/Subtractive VAE + HuggingFace BERT (v2 High-BLEU)
+# ImageCaption: 3x378x500 Element-Wise Additive/Subtractive VAE + HuggingFace BERT (v3 Q1 Paper)
 
 # Dataset settings
 dataset:
-  name: auto                  # "auto" (detects Flickr8k on Kaggle, else demo), "flickr8k", or "demo"
+  name: auto                  # "auto", "flickr8k", "flickr30k", "coco", or "demo"
   data_dir: ""                # Optional explicit path to dataset folder
-  auto_download: true         # Try kagglehub download if flickr8k requested/missing on Kaggle
-  val_ratio: 0.1
-  test_ratio: 0.1
+  split_mode: karpathy        # "karpathy" (standard 6k/1k/1k, 29k/1k/1k, 113k/5k/5k) or "random"
+  karpathy_json: ""           # Optional explicit path to Karpathy split JSON
+  auto_download: true         # Try kagglehub/karpathy download if missing
+  val_ratio: 0.1              # Used only when split_mode == "random"
+  test_ratio: 0.1             # Used only when split_mode == "random"
   max_samples: 0              # 0 = use all images; >0 = limit for quick debugging
   demo_num_images: 80         # Used only when dataset.name == "demo"
-  image_height: 378           # Exact target image height
+  image_height: 378           # Exact target image height (stays 378x500 for add/subtract!)
   image_width: 500            # Exact target image width
-  num_captions: 5             # Captions per image (Flickr8k has 5 captions/image)
+  num_captions: 5             # Captions per image
   min_word_freq: 2
   max_caption_len: 30
   cache_dir: outputs/cache
@@ -21,24 +23,28 @@ text_encoder:
   model_name: bert-base-uncased  # Loaded directly from HuggingFace
   embed_dim: 768                 # BERT-base hidden size
   repeat_count: 147              # 5 * 768 * 147 = 564,480 / 567,000 (99.6% of 3x378x500)
-  center_embeddings: true        # Subtract training BERT mean (kills anisotropy for sharper captions!)
-  batch_size: 128                # Batch size when pre-extracting BERT embeddings
-  max_length: 48                 # Max BERT token length
+  center_embeddings: true        # Subtract training BERT mean (kills anisotropy!)
+  batch_size: 128
+  max_length: 48
 
 # Model settings
 model:
-  arch: residual              # "residual" (ResNet VAE + exact periodic residual head) or "pixel_conv"
-  backbone: resnet50          # "resnet50" (stronger 2048-d features) or "resnet18" (lighter)
-  pretrained_encoder: true    # Use pretrained ImageNet weights for backbone
-  set_matching: true          # Exact optimal permutation matching (120 perms) over 5 unordered captions
-  embed_scale: 0.5            # Scales unit-norm BERT vec by embed_scale * sqrt(768) to match [-1, 1] pixels
-  residual_alpha: 1.0         # Y_target = X + alpha * E_img; recovered E_hat = (Y_hat - X) / alpha
-  latent_dim: 512             # VAE latent bottleneck dimension Z
-  base_channels: 32           # Used by "pixel_conv" arch
-  word_embed_dim: 384         # Upgraded from 256 for richer vocabulary decoding
-  text_hidden_dim: 768        # Matched to BERT 768-d hidden size
-  text_num_layers: 2          # 2-layer GRU decoder
-  use_skip_connection: false  # Used by "pixel_conv" arch
+  arch: residual                 # "residual" (X + alpha*E_img), "pixel_conv", or "direct" (no add/subtract ablation)
+  backbone: clip_vit_l14         # "clip_vit_l14", "dinov2_b", "resnet50", or "resnet18"
+  pretrained_encoder: true
+  use_slot_decoder: true         # true = 5 learned slot queries + 2-layer TransformerDecoder on patch tokens; false = MLP
+  slot_num_layers: 2
+  slot_num_heads: 8
+  slot_dim: 768
+  set_matching: true             # Exact optimal permutation matching (120 perms) over 5 unordered captions
+  embed_scale: 0.5               # Scales unit-norm BERT vec by embed_scale * sqrt(768) to match [-1, 1] pixels
+  residual_alpha: 1.0            # Y_target = X + alpha * E_img; recovered E_hat = (Y_hat - X) / alpha
+  latent_dim: 512                # VAE latent bottleneck dimension Z
+  base_channels: 32              # Used by "pixel_conv" arch
+  word_embed_dim: 384
+  text_hidden_dim: 768
+  text_num_layers: 2
+  use_skip_connection: false     # Used by "pixel_conv" arch
   dropout: 0.25
 
 # Stage 1: BERT-Embedding -> Text Decoder training
@@ -47,29 +53,54 @@ text_decoder:
   batch_size: 128
   lr: 1.2e-3
   weight_decay: 1.0e-4
-  label_smoothing: 0.05       # Regularizes probabilities for higher BLEU-4 & CIDEr
+  label_smoothing: 0.05
 
 # Stage 2: 3x378x500 Additive/Subtractive VAE training (X -> Y_hat ≈ X + alpha * E_img)
 vae:
-  epochs: 25
+  epochs: 15                     # Regularized 15-epoch schedule (prevents overfitting)
   batch_size: 32
-  lr: 3.0e-4                  # Slightly gentler lr for fine-tuning ResNet-50 cleanly
-  backbone_lr_scale: 0.2      # Lower lr on pretrained visual backbone prevents catastrophic forgetting
-  weight_decay: 1.0e-4
-  recon_weight: 1.5           # Weight on element-wise pixel MSE(Y_hat, X + alpha * E_img)
-  cosine_weight: 8.0          # Weight on 1 - cos(unmap((Y_hat - X)/alpha), E_bert)
-  contrastive_weight: 1.0     # In-batch InfoNCE loss kills mean-caption collapse!
+  grad_accum_steps: 1            # Increase if using larger ViT backbone on smaller VRAM
+  lr: 3.0e-4                     # Head learning rate
+  backbone_lr: 1.0e-5            # Unfrozen backbone LR
+  layer_lr_decay: 0.85           # Layer-wise LR decay for ViT/ResNet backbone blocks
+  freeze_backbone_epochs: 3      # Freeze backbone first 3 epochs, then unfreeze cleanly
+  weight_decay: 0.05             # Raised WD on head to curb overfitting
+  recon_weight: 1.5              # Element-wise pixel MSE(Y_hat, X + alpha * E_img)
+  cosine_weight: 8.0             # 1 - cos(unmap((Y_hat - X)/alpha), E_bert)
+  contrastive_weight: 1.0        # InfoNCE (+ optional memory queue)
   contrastive_temp: 0.07
-  caption_ce_weight: 0.8      # End-to-end word-level CE loss through frozen TextDecoder!
-  kl_weight: 0.001            # Beta in beta-VAE
+  use_memory_queue: true         # 4096-embedding negative queue stops InfoNCE saturation at 0.03
+  queue_size: 4096
+  caption_ce_weight: 0.8         # End-to-end word-level CE loss through frozen TextDecoder
+  kl_weight: 0.0005              # Small beta in beta-VAE
   kl_warmup_epochs: 5
+  use_augmentation: true         # RandomResizedCrop(0.7-1.0), HFlip, light ColorJitter BEFORE Y_target
+  use_ema: true                  # EMA weights for val & test
+  ema_decay: 0.999
+  noise_aug_std: 0.0             # Optional Gaussian noise injected into Y_hat before subtraction during training
   use_amp: true
 
-# General runtime settings
+# Stage 3: Decoder Adaptation on real recovered e_hat (removes train/test mismatch)
+stage3:
+  enabled: true
+  epochs: 6                      # Fine-tune GRU decoder with frozen VAE (50% e_hat, 50% clean GT)
+  lr: 2.0e-4
+  mix_ratio: 0.5                 # Fraction of batch using recovered e_hat (sample=True)
+  joint_epochs: 2                # Optional tiny-LR joint fine-tuning (0 to disable)
+  joint_lr: 1.0e-5
+
+# General runtime & inference settings
 runtime:
   seed: 42
   num_workers: 2
   device: auto
   output_dir: outputs
   num_vis_samples: 6
-  beam_size: 3                # Beam search during eval/inference (big BLEU-4 & CIDEr boost!)
+  beam_size: 5                   # Beam search width
+  length_penalty: 0.7            # Default length penalty (auto-tuned on val when tune_length_penalty=true)
+  tune_length_penalty: true
+  length_penalty_grid: [0.5, 0.7, 1.0, 1.2]
+  use_reranking: true            # Cycle-consistency BERT reranking over top-N beams
+  rerank_top_n: 5
+  use_mbr: true                  # Minimum Bayes Risk consensus slot selection across 5 slots
+  use_pycocoevalcap: true        # Standard PTBTokenizer + BLEU-1..4, METEOR, ROUGE-L, CIDEr, SPICE
