@@ -430,9 +430,12 @@ def load_dataset_splits(
 
     # Auto-detect dataset if name == "auto"
     if name == "auto":
-        if _find_karpathy_json("coco", search_roots, karpathy_json):
+        kaggle_in = Path("/kaggle/input")
+        if _find_karpathy_json("coco", [p for p in search_roots if p != Path(cache_dir)], karpathy_json):
             name = "coco"
-        elif _find_karpathy_json("flickr30k", search_roots, karpathy_json) or _find_flickr_captions(Path("/kaggle/input"), "flickr30k")[0]:
+        elif kaggle_in.exists() and any("flickr30k" in str(p).lower() for p in kaggle_in.rglob("*.csv")):
+            name = "flickr30k"
+        elif kaggle_in.exists() and any("flickr30k" in str(p).lower() for p in kaggle_in.rglob("*.token")):
             name = "flickr30k"
         else:
             name = "flickr8k"

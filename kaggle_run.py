@@ -16,6 +16,7 @@ def run_cmd(cmd: list[str], cwd: Path | None = None) -> None:
     print(f"$ {' '.join(cmd)}", flush=True)
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 

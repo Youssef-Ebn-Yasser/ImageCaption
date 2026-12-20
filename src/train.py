@@ -555,8 +555,11 @@ def train_vae_stage2(
     accum = max(1, cfg.vae.grad_accum_steps)
 
     for epoch in range(1, cfg.vae.epochs + 1):
-        # Unfreeze backbone cleanly after freeze window
+        # Unfreeze backbone cleanly after freeze window (free old optimizer states first!)
         if freeze_ep > 0 and epoch == freeze_ep + 1:
+            del optimizer, scheduler
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             vae.set_backbone_trainable(True)
             optimizer = _build_optimizer()
             remaining = max(cfg.vae.epochs - freeze_ep, 1)
@@ -651,8 +654,13 @@ def train_vae_stage2(
         for k in sums:
             history[f"train_{k}"].append(sums[k] / max(nb, 1))
 
-        # Evaluate using EMA weights when enabled!
-        eval_model = ema.ema if ema is not None else vae
+        # Evaluate using EMA weights when enabled (swap cleanly to avoid duplicating GPU VRAM)!
+        if ema is not None:
+            orig_state = {k: v.cpu().clone() for k, v in vae.state_dict().items()}
+            vae.load_state_dict({k: v.to(device) for k, v in ema.state_dict().items()})
+            eval_model = vae
+        else:
+            eval_model = vae
         val_metrics = evaluate_vae(
             eval_model, decoder, val_loader, val_map, tokenizer, device,
             use_amp=cfg.vae.use_amp, set_matching=cfg.model.set_matching,
@@ -668,6 +676,10 @@ def train_vae_stage2(
             best_cider = val_metrics["val_cider"]
             best_metrics = dict(val_metrics)
             best_state = {k: v.cpu().clone() for k, v in eval_model.state_dict().items()}
+
+        if ema is not None:
+            vae.load_state_dict({k: v.to(device) for k, v in orig_state.items()})
+            del orig_state
 
         print(
             f"  [VAE] Ep {epoch:02d}/{cfg.vae.epochs:02d} | mse={history['train_recon'][-1]:.4f} | "

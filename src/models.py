@@ -60,22 +60,24 @@ def match_caption_set(
 
 
 class ModelEMA:
-    """Exponential Moving Average of model weights (decay=0.999) for eval/test."""
+    """Exponential Moving Average of model weights (stored on CPU to save GPU VRAM!)."""
 
     def __init__(self, model: nn.Module, decay: float = 0.999):
         self.decay = decay
-        self.ema = copy.deepcopy(model).eval()
+        self.num_updates = 0
+        self.ema = copy.deepcopy(model).cpu().eval()
         for p in self.ema.parameters():
             p.requires_grad_(False)
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
-        d = self.decay
+        self.num_updates += 1
+        d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
         msd = model.state_dict()
         for k, v in self.ema.state_dict().items():
-            src = msd[k]
+            src = msd[k].detach().cpu()
             if v.dtype.is_floating_point:
-                v.mul_(d).add_(src.detach().to(v.dtype), alpha=1.0 - d)
+                v.mul_(d).add_(src.to(v.dtype), alpha=1.0 - d)
             else:
                 v.copy_(src)
 
@@ -83,7 +85,7 @@ class ModelEMA:
         return self.ema.state_dict()
 
     def load_state_dict(self, state_dict: Dict) -> None:
-        self.ema.load_state_dict(state_dict)
+        self.ema.load_state_dict({k: v.cpu() for k, v in state_dict.items()})
 
 
 class EmbeddingMemoryQueue:
@@ -151,6 +153,8 @@ class PatchTokenVisionEncoder(nn.Module):
                 self.internal_size = 224
             self.feat_dim = int(self.backbone.config.hidden_size)
             self.num_layers = int(self.backbone.config.num_hidden_layers)
+            if hasattr(self.backbone, "gradient_checkpointing_enable"):
+                self.backbone.gradient_checkpointing_enable()
 
         elif self.backbone_name == "dinov2_b":
             from transformers import AutoConfig, AutoModel, Dinov2Config, Dinov2Model
@@ -182,6 +186,8 @@ class PatchTokenVisionEncoder(nn.Module):
                 self.internal_size = 224
             self.feat_dim = int(self.backbone.config.hidden_size)
             self.num_layers = int(self.backbone.config.num_hidden_layers)
+            if hasattr(self.backbone, "gradient_checkpointing_enable"):
+                self.backbone.gradient_checkpointing_enable()
 
         elif self.backbone_name in ("resnet50", "resnet18"):
             mean = [0.485, 0.456, 0.406]
