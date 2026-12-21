@@ -368,18 +368,27 @@ def plot_training_curves(
     fig, axes = plt.subplots(2, 2, figsize=(13, 9))
     fig.suptitle("Residual Additive VAE — Training Progress", fontsize=14, fontweight="bold")
 
-    # 1. Stage 1 Text AE loss
+    # 1. Stage 1 Text AE loss (or Retrieval Bank note when Stage 1 is skipped!)
     ax = axes[0, 0]
     if text_ae_history.get("train_loss"):
         epochs = range(1, len(text_ae_history["train_loss"]) + 1)
         ax.plot(epochs, text_ae_history["train_loss"], label="Train CE Loss", lw=2)
         if text_ae_history.get("val_loss"):
             ax.plot(epochs, text_ae_history["val_loss"], label="Val CE Loss", lw=2, linestyle="--")
-    ax.set_title("Stage 1: BERT -> Text Decoder Loss")
-    ax.set_xlabel("Epoch")
-    ax.set_ylabel("Cross-Entropy Loss")
-    ax.grid(True, alpha=0.3)
-    ax.legend()
+        ax.set_title("Stage 1: BERT -> Text Decoder Loss")
+        ax.set_xlabel("Epoch")
+        ax.set_ylabel("Cross-Entropy Loss")
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+    else:
+        ax.text(
+            0.5, 0.5, "Stage 1 Skipped\n(Nearest-Neighbor BERT\nRetrieval Bank Active)",
+            ha="center", va="center", fontsize=12, fontweight="bold", color="#2a9d8f",
+            transform=ax.transAxes,
+        )
+        ax.set_title("Stage 1: Retrieval Bank (0 Epochs)")
+        ax.set_xticks([])
+        ax.set_yticks([])
 
     # 2. Stage 2 VAE Total & Reconstruction Loss
     ax = axes[0, 1]

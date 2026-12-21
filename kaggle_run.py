@@ -36,6 +36,7 @@ def ensure_repo(repo_url: str, target_dir: Path) -> Path:
 def main() -> None:
     p = argparse.ArgumentParser(description="Kaggle runner for v3 Additive/Subtractive VAE")
     p.add_argument("--dataset", type=str, default="auto", choices=["auto", "flickr8k", "flickr30k", "coco", "demo"])
+    p.add_argument("--decoder-mode", type=str, default="retrieval", choices=["retrieval", "gru"])
     p.add_argument("--arch", type=str, default="residual", choices=["residual", "direct", "pixel_conv"])
     p.add_argument("--backbone", type=str, default="clip_vit_l14", choices=["clip_vit_l14", "dinov2_b", "resnet50", "resnet18"])
     p.add_argument("--repeats", type=int, default=147)
@@ -78,6 +79,7 @@ def main() -> None:
             sys.executable, "-u", "src/train.py",
             "--config", "configs/default.yaml",
             "--dataset", args.dataset,
+            "--decoder-mode", args.decoder_mode,
             "--arch", args.arch,
             "--backbone", args.backbone,
             "--repeats", str(args.repeats),

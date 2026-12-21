@@ -6,6 +6,13 @@ All hard constraints are preserved unchanged:
 - Reverse extraction computes `E_hat = (Y_hat - X) / alpha`, averages `R` repeats to `5x768`, and decodes captions.
 - Two-stage pipeline, centered BERT embeddings, exact 120-permutation set matching, and `arch=pixel_conv` are preserved.
 
+## v3.1 — Zero-Stage-1 Nearest-Neighbor Retrieval Bank
+- `model.decoder_mode` / `--decoder-mode`: defaults to `"retrieval"` (set `"gru"` for the previous Stage 1+3 GRU decoder).
+  - Builds a training-only centered BERT caption retrieval bank (zero val/test leakage).
+  - Completely skips **Stage 1** (`TextDecoder` training), **Stage 3** (decoder adaptation), and Caption CE loss in Stage 2.
+  - Decodes all 5 recovered `(Ŷ − X)/α` vectors by 1-line cosine `argmax` lookup over the bank — keeping `R = 147×`, 100% fluent English sentences, and fast epoch evaluations!
+  - Works seamlessly with MBR consensus, `pycocoevalcap`, noise-robustness (`--run-noise-exp`), and `src/infer.py`.
+
 ## New Config & CLI Flags
 
 ### 1. Stronger Vision Encoder (`src/models.py`, `configs/default.yaml`)

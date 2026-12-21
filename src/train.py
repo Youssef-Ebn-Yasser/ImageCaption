@@ -66,6 +66,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--split-mode", type=str, default=None, choices=["karpathy", "random"])
     p.add_argument("--karpathy-json", type=str, default=None)
     p.add_argument("--bert-model", type=str, default=None)
+    p.add_argument("--decoder-mode", type=str, default=None, choices=["retrieval", "gru"])
     p.add_argument("--arch", type=str, default=None, choices=["residual", "direct", "pixel_conv"])
     p.add_argument("--backbone", type=str, default=None, choices=["clip_vit_l14", "dinov2_b", "resnet50", "resnet18"])
     p.add_argument("--no-slot-decoder", action="store_true")
@@ -115,6 +116,7 @@ def apply_overrides(cfg: ProjectConfig, args: argparse.Namespace) -> ProjectConf
     if args.split_mode is not None: cfg.dataset.split_mode = args.split_mode
     if args.karpathy_json is not None: cfg.dataset.karpathy_json = args.karpathy_json
     if args.bert_model is not None: cfg.text_encoder.model_name = args.bert_model
+    if args.decoder_mode is not None: cfg.model.decoder_mode = args.decoder_mode
     if args.arch is not None: cfg.model.arch = args.arch
     if args.backbone is not None: cfg.model.backbone = args.backbone
     if args.no_slot_decoder: cfg.model.use_slot_decoder = False
@@ -315,9 +317,47 @@ def evaluate_oracle_bert(
 
 
 @torch.no_grad()
+def evaluate_oracle_retrieval(
+    val_items: List[Dict],
+    bert_embs: Dict[str, torch.Tensor],
+    bank_embs: torch.Tensor,
+    bank_caps: List[str],
+    device: torch.device,
+    use_pycocoevalcap: bool = True,
+) -> Dict[str, float]:
+    """Upper-bound check for the training-only Nearest-Neighbor BERT Retrieval Bank."""
+    bank_dev = bank_embs.to(device).float()
+    hyps_str: List[str] = []
+    refs_str: List[List[str]] = []
+    for start in range(0, len(val_items), 256):
+        chunk = val_items[start : start + 256]
+        q = torch.stack([bert_embs[it["image_id"]][0] for it in chunk], dim=0).to(device).float()
+        best_idx = (q @ bank_dev.T).argmax(dim=-1).cpu().tolist()
+        for bi, it in zip(best_idx, chunk):
+            hyps_str.append(bank_caps[bi])
+            refs_str.append(it["captions"])
+
+    if use_pycocoevalcap:
+        metrics = compute_pycocoevalcap_metrics(refs_str, hyps_str)
+    else:
+        ref_t = [[clean_and_tokenize(c) for c in r] for r in refs_str]
+        hyp_t = [clean_and_tokenize(h) for h in hyps_str]
+        b = compute_corpus_bleu(ref_t, hyp_t, max_n=4)
+        c = compute_cider_d(ref_t, hyp_t)
+        metrics = {**b, "cider": c, "cider_100": c * 100.0, "evaluator": "builtin"}
+    print(
+        f"  [Oracle Retrieval Ceiling] (cos=1.000, bank={len(bank_caps)}) | "
+        f"B-1={metrics['bleu_1']:.4f} | B-4={metrics['bleu_4']:.4f} | "
+        f"CIDEr={metrics['cider']:.4f} ({metrics['cider_100']:.1f}) [{metrics['evaluator']}]",
+        flush=True,
+    )
+    return metrics
+
+
+@torch.no_grad()
 def evaluate_vae(
     vae: FullResAdditiveConvVAE,
-    decoder: BertTextDecoder,
+    decoder: Optional[BertTextDecoder],
     loader: DataLoader,
     grouped_map: Dict[str, List[str]],
     tokenizer: CaptionTokenizer,
@@ -334,10 +374,15 @@ def evaluate_vae(
     center_embeddings: bool = True,
     use_pycocoevalcap: bool = False,
     noise_std: float = 0.0,
+    bank_embs: Optional[torch.Tensor] = None,
+    bank_caps: Optional[List[str]] = None,
     desc: str = "Evaluating",
 ) -> Dict[str, float]:
     vae.eval()
-    decoder.eval()
+    if decoder is not None:
+        decoder.eval()
+    use_retrieval = (decoder is None) and (bank_embs is not None) and (bank_caps is not None) and (bank_embs.numel() > 0)
+    bank_dev = bank_embs.to(device).float() if use_retrieval else None
 
     total_recon = 0.0
     total_res_mse = 0.0
@@ -376,8 +421,12 @@ def evaluate_vae(
         B, K, D = e_hat_unit.shape
         e_flat = e_hat_unit.reshape(B * K, D).float()
 
-        # Generate slot captions (with optional beam search + cycle-consistency BERT reranking)
-        if beam_size > 1 and (use_reranking and bert_encoder is not None):
+        # Generate slot captions via Nearest-Neighbor Retrieval Bank OR GRU Decoder
+        if use_retrieval:
+            sims = e_flat @ bank_dev.T  # [B*K, M]
+            best_idx = sims.argmax(dim=-1).cpu().tolist()
+            slots_str = [[bank_caps[best_idx[b * K + k]] for k in range(K)] for b in range(B)]
+        elif beam_size > 1 and (use_reranking and bert_encoder is not None):
             cands = decoder.generate_beam_with_candidates(
                 e_flat, bos_id=tokenizer.bos_id, eos_id=tokenizer.eos_id,
                 max_len=tokenizer.max_len, beam_size=beam_size,
@@ -493,26 +542,29 @@ def evaluate_vae(
 
 def train_vae_stage2(
     vae: FullResAdditiveConvVAE,
-    decoder: BertTextDecoder,
+    decoder: Optional[BertTextDecoder],
     train_loader: DataLoader,
     val_loader: DataLoader,
     val_map: Dict[str, List[str]],
     tokenizer: CaptionTokenizer,
     cfg: ProjectConfig,
     device: torch.device,
+    bank_embs: Optional[torch.Tensor] = None,
+    bank_caps: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, List[float]], Dict[str, float], Optional[ModelEMA]]:
     print(
-        f"\n=== Stage 2: Training {cfg.model.arch} VAE (backbone={cfg.model.backbone}, "
-        f"slots={cfg.model.use_slot_decoder}, aug={cfg.vae.use_augmentation}, "
-        f"ema={cfg.vae.use_ema}, queue={cfg.vae.use_memory_queue}, "
+        f"\n=== Stage 2: Training {cfg.model.arch} VAE (decoder={cfg.model.decoder_mode}, "
+        f"backbone={cfg.model.backbone}, slots={cfg.model.use_slot_decoder}, "
+        f"aug={cfg.vae.use_augmentation}, ema={cfg.vae.use_ema}, queue={cfg.vae.use_memory_queue}, "
         f"epochs={cfg.vae.epochs}) ===",
         flush=True,
     )
     vae = vae.to(device)
-    decoder = decoder.to(device)
-    for p in decoder.parameters():
-        p.requires_grad_(False)
-    decoder.eval()
+    if decoder is not None:
+        decoder = decoder.to(device)
+        for p in decoder.parameters():
+            p.requires_grad_(False)
+        decoder.eval()
 
     # Freeze backbone for first N epochs, then unfreeze cleanly with layer-wise LR decay
     freeze_ep = cfg.vae.freeze_backbone_epochs if cfg.model.arch in ("residual", "direct") else 0
@@ -612,7 +664,7 @@ def train_vae_stage2(
                 )
 
                 cap_ce = torch.tensor(0.0, device=device)
-                if cfg.vae.caption_ce_weight > 0.0:
+                if decoder is not None and cfg.vae.caption_ce_weight > 0.0:
                     B, K, L = matched_toks.shape
                     flat_emb = e_hat_unit.reshape(B * K, -1).float()
                     flat_tok = matched_toks.reshape(B * K, L)
@@ -665,6 +717,7 @@ def train_vae_stage2(
             eval_model, decoder, val_loader, val_map, tokenizer, device,
             use_amp=cfg.vae.use_amp, set_matching=cfg.model.set_matching,
             beam_size=1, use_mbr=False, use_pycocoevalcap=False,
+            bank_embs=bank_embs, bank_caps=bank_caps,
             desc=f"[Stage 2] Val Ep {epoch:02d}/{cfg.vae.epochs:02d}",
         )
         for k in ("val_recon", "val_residual_mse", "val_txt_cosine", "val_comb_cosine",
@@ -847,13 +900,15 @@ def train_stage3_decoder_adaptation(
 
 def run_noise_robustness_experiment(
     vae: FullResAdditiveConvVAE,
-    decoder: BertTextDecoder,
+    decoder: Optional[BertTextDecoder],
     test_loader: DataLoader,
     test_map: Dict[str, List[str]],
     tokenizer: CaptionTokenizer,
     cfg: ProjectConfig,
     device: torch.device,
     out_dir: Path,
+    bank_embs: Optional[torch.Tensor] = None,
+    bank_caps: Optional[List[str]] = None,
 ) -> Dict:
     """Measure repeat-averaging noise cancellation: CIDEr vs R in {1,7,21,49,147} across noise std."""
     print("\n=== Noise Robustness Study (Repeat-Averaging Cancellation Proof) ===", flush=True)
@@ -877,6 +932,7 @@ def run_noise_robustness_experiment(
                 vae, decoder, test_loader, test_map, tokenizer, device,
                 use_amp=cfg.vae.use_amp, set_matching=cfg.model.set_matching,
                 beam_size=1, noise_std=std, use_pycocoevalcap=False,
+                bank_embs=bank_embs, bank_caps=bank_caps,
                 desc=f"Noise std={std} R={r}",
             )
             ciders.append(round(m["val_cider_100"], 2))
@@ -937,35 +993,58 @@ def run_single_seed(cfg: ProjectConfig, run_noise_exp: bool = False, skip_infer:
     else:
         bert_embs, bert_mean = raw_bert_embs, torch.zeros(cfg.text_encoder.embed_dim)
 
-    # Stage 1 (cached)
-    decoder = BertTextDecoder(
-        vocab_size=tokenizer.vocab_size, embed_dim=cfg.text_encoder.embed_dim,
-        word_embed_dim=cfg.model.word_embed_dim, hidden_dim=cfg.model.text_hidden_dim,
-        num_layers=cfg.model.text_num_layers, pad_id=tokenizer.pad_id, dropout=cfg.model.dropout,
-    )
-    dec_key = (
-        f"{resolved}|{cfg.dataset.split_mode}|{tokenizer.vocab_size}|{cfg.text_encoder.model_name}|"
-        f"{cfg.text_encoder.center_embeddings}|{cfg.model.word_embed_dim}|{cfg.model.text_hidden_dim}|"
-        f"{cfg.model.text_num_layers}|{cfg.text_decoder.epochs}|{cfg.text_decoder.label_smoothing}|"
-        f"{len(train_items)}|{cfg.runtime.seed}"
-    )
-    dec_cache = ensure_dir(cfg.dataset.cache_dir) / f"text_dec_{resolved}_{hashlib.md5(dec_key.encode()).hexdigest()[:12]}.pt"
-    if dec_cache.exists():
-        print(f"[Cache] Loading Stage-1 TextDecoder from {dec_cache}", flush=True)
-        cd = torch.load(dec_cache, map_location="cpu", weights_only=False)
-        decoder.load_state_dict(cd["state_dict"])
-        decoder = decoder.to(device)
-        dec_history, oracle_metrics = cd["history"], cd["oracle_metrics"]
-    else:
-        dl_tr = DataLoader(BertCaptionDataset(train_items, bert_embs, tokenizer), batch_size=cfg.text_decoder.batch_size, shuffle=True)
-        dl_va = DataLoader(BertCaptionDataset(val_items, bert_embs, tokenizer), batch_size=cfg.text_decoder.batch_size, shuffle=False)
-        dec_history = train_text_decoder(decoder, dl_tr, dl_va, tokenizer, cfg, device)
-        oracle_metrics = evaluate_oracle_bert(
-            decoder, val_items, bert_embs, tokenizer, device,
-            beam_size=cfg.runtime.beam_size, length_penalty=cfg.runtime.length_penalty,
+    # Build training-only BERT caption retrieval bank (zero val/test leakage!)
+    seen = set()
+    bank_caps: List[str] = []
+    bank_embs_list: List[torch.Tensor] = []
+    for it in train_items:
+        for cap, emb in zip(it["captions"], bert_embs[it["image_id"]]):
+            if cap not in seen:
+                seen.add(cap)
+                bank_caps.append(cap)
+                bank_embs_list.append(emb)
+    bank_tensor = torch.stack(bank_embs_list, dim=0) if bank_embs_list else torch.empty(0, cfg.text_encoder.embed_dim)
+    print(f"[Retrieval Bank] {len(bank_caps):,} unique training captions ready (0 Stage-1 training!).", flush=True)
+
+    use_retrieval = cfg.model.decoder_mode.lower() == "retrieval"
+    dec_history: Dict[str, List[float]] = {"train_loss": [], "val_loss": []}
+
+    if use_retrieval:
+        decoder: Optional[BertTextDecoder] = None
+        oracle_metrics = evaluate_oracle_retrieval(
+            val_items, bert_embs, bank_tensor, bank_caps, device,
             use_pycocoevalcap=cfg.runtime.use_pycocoevalcap,
         )
-        torch.save({"state_dict": {k: v.cpu() for k, v in decoder.state_dict().items()}, "history": dec_history, "oracle_metrics": oracle_metrics}, dec_cache)
+    else:
+        # Stage 1 (cached GRU decoder)
+        decoder = BertTextDecoder(
+            vocab_size=tokenizer.vocab_size, embed_dim=cfg.text_encoder.embed_dim,
+            word_embed_dim=cfg.model.word_embed_dim, hidden_dim=cfg.model.text_hidden_dim,
+            num_layers=cfg.model.text_num_layers, pad_id=tokenizer.pad_id, dropout=cfg.model.dropout,
+        )
+        dec_key = (
+            f"{resolved}|{cfg.dataset.split_mode}|{tokenizer.vocab_size}|{cfg.text_encoder.model_name}|"
+            f"{cfg.text_encoder.center_embeddings}|{cfg.model.word_embed_dim}|{cfg.model.text_hidden_dim}|"
+            f"{cfg.model.text_num_layers}|{cfg.text_decoder.epochs}|{cfg.text_decoder.label_smoothing}|"
+            f"{len(train_items)}|{cfg.runtime.seed}"
+        )
+        dec_cache = ensure_dir(cfg.dataset.cache_dir) / f"text_dec_{resolved}_{hashlib.md5(dec_key.encode()).hexdigest()[:12]}.pt"
+        if dec_cache.exists():
+            print(f"[Cache] Loading Stage-1 TextDecoder from {dec_cache}", flush=True)
+            cd = torch.load(dec_cache, map_location="cpu", weights_only=False)
+            decoder.load_state_dict(cd["state_dict"])
+            decoder = decoder.to(device)
+            dec_history, oracle_metrics = cd["history"], cd["oracle_metrics"]
+        else:
+            dl_tr = DataLoader(BertCaptionDataset(train_items, bert_embs, tokenizer), batch_size=cfg.text_decoder.batch_size, shuffle=True)
+            dl_va = DataLoader(BertCaptionDataset(val_items, bert_embs, tokenizer), batch_size=cfg.text_decoder.batch_size, shuffle=False)
+            dec_history = train_text_decoder(decoder, dl_tr, dl_va, tokenizer, cfg, device)
+            oracle_metrics = evaluate_oracle_bert(
+                decoder, val_items, bert_embs, tokenizer, device,
+                beam_size=cfg.runtime.beam_size, length_penalty=cfg.runtime.length_penalty,
+                use_pycocoevalcap=cfg.runtime.use_pycocoevalcap,
+            )
+            torch.save({"state_dict": {k: v.cpu() for k, v in decoder.state_dict().items()}, "history": dec_history, "oracle_metrics": oracle_metrics}, dec_cache)
 
     # Stage 2
     vae = FullResAdditiveConvVAE(
@@ -1001,16 +1080,19 @@ def run_single_seed(cfg: ProjectConfig, run_noise_exp: bool = False, skip_infer:
     val_map = {it["image_id"]: it["captions"] for it in val_items}
     test_map = {it["image_id"]: it["captions"] for it in test_items}
 
-    vae_history, best_val, _ = train_vae_stage2(vae, decoder, vae_tr, vae_va, val_map, tokenizer, cfg, device)
+    vae_history, best_val, _ = train_vae_stage2(
+        vae, decoder, vae_tr, vae_va, val_map, tokenizer, cfg, device,
+        bank_embs=bank_tensor, bank_caps=bank_caps,
+    )
 
-    # Stage 3: Decoder adaptation on recovered e_hat
+    # Stage 3: Decoder adaptation (GRU mode only; skipped automatically in retrieval mode!)
     stage3_val = None
-    if cfg.stage3.enabled:
+    if (not use_retrieval) and cfg.stage3.enabled and decoder is not None:
         stage3_val = train_stage3_decoder_adaptation(vae, decoder, vae_tr, vae_va, val_map, tokenizer, cfg, device)
 
-    # Tune length_penalty on val
+    # Tune length_penalty on val (GRU beam mode only)
     best_lp = cfg.runtime.length_penalty
-    if cfg.runtime.tune_length_penalty and cfg.runtime.beam_size > 1:
+    if (not use_retrieval) and cfg.runtime.tune_length_penalty and cfg.runtime.beam_size > 1:
         best_lp_cider = -1.0
         for lp in cfg.runtime.length_penalty_grid:
             m_lp = evaluate_vae(
@@ -1024,9 +1106,9 @@ def run_single_seed(cfg: ProjectConfig, run_noise_exp: bool = False, skip_infer:
                 best_lp = lp
         print(f"[Tune] Best val length_penalty={best_lp} (val CIDEr={best_lp_cider*100:.2f})", flush=True)
 
-    # Optional BERT encoder for cycle-consistency reranking on test
+    # Optional BERT encoder for cycle-consistency reranking on test (GRU mode only)
     rerank_bert = None
-    if cfg.runtime.use_reranking and cfg.runtime.beam_size > 1 and resolved != "demo":
+    if (not use_retrieval) and cfg.runtime.use_reranking and cfg.runtime.beam_size > 1 and resolved != "demo":
         try:
             rerank_bert = HuggingFaceBERTEncoder(
                 model_name=cfg.text_encoder.model_name, max_length=cfg.text_encoder.max_length, device=device
@@ -1038,11 +1120,12 @@ def run_single_seed(cfg: ProjectConfig, run_noise_exp: bool = False, skip_infer:
     test_metrics = evaluate_vae(
         vae, decoder, vae_te, test_map, tokenizer, device,
         use_amp=cfg.vae.use_amp, set_matching=cfg.model.set_matching,
-        beam_size=cfg.runtime.beam_size, length_penalty=best_lp,
+        beam_size=(1 if use_retrieval else cfg.runtime.beam_size), length_penalty=best_lp,
         use_reranking=(rerank_bert is not None), rerank_top_n=cfg.runtime.rerank_top_n,
         use_mbr=cfg.runtime.use_mbr, bert_encoder=rerank_bert,
         bert_mean=bert_mean, center_embeddings=cfg.text_encoder.center_embeddings,
         use_pycocoevalcap=cfg.runtime.use_pycocoevalcap,
+        bank_embs=bank_tensor, bank_caps=bank_caps,
         desc="[Test] Final Evaluation",
     )
     if rerank_bert is not None:
@@ -1055,7 +1138,7 @@ def run_single_seed(cfg: ProjectConfig, run_noise_exp: bool = False, skip_infer:
         return f"{v:.4f}" if isinstance(v, (int, float)) else "--"
 
     print(
-        f"\n=== Test Results ({resolved}, seed={cfg.runtime.seed}, beam={cfg.runtime.beam_size}, lp={best_lp}) ===\n"
+        f"\n=== Test Results ({resolved}, mode={cfg.model.decoder_mode}, seed={cfg.runtime.seed}) ===\n"
         f"  evaluator={test_metrics.get('evaluator', 'builtin')} | cos(ê,e)={test_metrics['val_txt_cosine']:.4f} | "
         f"B-1={_fmt_opt('bleu_1')} | B-4={_fmt_opt('bleu_4')} | M={_fmt_opt('meteor')} | "
         f"R-L={_fmt_opt('rouge_l')} | CIDEr={_fmt_opt('cider')} ({test_metrics.get('cider_100',0):.1f}) | "
@@ -1065,26 +1148,25 @@ def run_single_seed(cfg: ProjectConfig, run_noise_exp: bool = False, skip_infer:
 
     noise_results = None
     if run_noise_exp and cfg.model.arch != "direct":
-        noise_results = run_noise_robustness_experiment(vae, decoder, vae_te, test_map, tokenizer, cfg, device, out_dir)
-
-    seen = set()
-    bank_caps, bank_embs = [], []
-    for it in train_items:
-        for cap, emb in zip(it["captions"], bert_embs[it["image_id"]]):
-            if cap not in seen:
-                seen.add(cap); bank_caps.append(cap); bank_embs.append(emb)
-    bank_tensor = torch.stack(bank_embs, dim=0) if bank_embs else torch.empty(0, cfg.text_encoder.embed_dim)
+        noise_results = run_noise_robustness_experiment(
+            vae, decoder, vae_te, test_map, tokenizer, cfg, device, out_dir,
+            bank_embs=bank_tensor, bank_caps=bank_caps,
+        )
 
     ckpt_path = out_dir / "bert_pixel_vae.pt"
     torch.save({
         "config": cfg.to_dict(), "dataset_name": resolved, "vocab_size": tokenizer.vocab_size,
-        "bert_mean": bert_mean, "decoder_state": decoder.state_dict(), "vae_state": vae.state_dict(),
+        "decoder_mode": cfg.model.decoder_mode,
+        "bert_mean": bert_mean,
+        "decoder_state": (decoder.state_dict() if decoder is not None else None),
+        "vae_state": vae.state_dict(),
         "retrieval_bank_embs": bank_tensor, "retrieval_bank_caps": bank_caps,
     }, ckpt_path)
     save_json({"dataset": resolved, "test_items": test_items}, out_dir / "splits.json")
     result_payload = {
-        "dataset": resolved, "seed": cfg.runtime.seed, "arch": cfg.model.arch,
-        "backbone": cfg.model.backbone, "use_slot_decoder": cfg.model.use_slot_decoder,
+        "dataset": resolved, "seed": cfg.runtime.seed, "decoder_mode": cfg.model.decoder_mode,
+        "arch": cfg.model.arch, "backbone": cfg.model.backbone,
+        "use_slot_decoder": cfg.model.use_slot_decoder,
         "repeat_count": cfg.text_encoder.repeat_count, "alpha": cfg.model.residual_alpha,
         "best_length_penalty": best_lp, "roundtrip_max_error": rt_err,
         "oracle_bert_val": oracle_metrics, "best_val_stage2": best_val,

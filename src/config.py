@@ -40,6 +40,7 @@ class TextEncoderConfig:
 
 @dataclass
 class ModelConfig:
+    decoder_mode: str = "retrieval"
     arch: str = "residual"
     backbone: str = "clip_vit_l14"
     pretrained_encoder: bool = True

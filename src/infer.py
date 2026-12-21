@@ -34,17 +34,20 @@ def load_bundle(checkpoint_path: str | Path, tokenizer_path: str | Path, device:
     tokenizer = CaptionTokenizer.load(tokenizer_path)
 
     d, t, m = cfg["dataset"], cfg["text_encoder"], cfg["model"]
-    decoder = BertTextDecoder(
-        vocab_size=tokenizer.vocab_size,
-        embed_dim=t["embed_dim"],
-        word_embed_dim=m["word_embed_dim"],
-        hidden_dim=m["text_hidden_dim"],
-        num_layers=m.get("text_num_layers", 2),
-        pad_id=tokenizer.pad_id,
-        dropout=0.0,
-    ).to(device)
-    decoder.load_state_dict(ckpt["decoder_state"])
-    decoder.eval()
+    decoder_mode = ckpt.get("decoder_mode", m.get("decoder_mode", "gru"))
+    decoder = None
+    if decoder_mode != "retrieval" and ckpt.get("decoder_state") is not None:
+        decoder = BertTextDecoder(
+            vocab_size=tokenizer.vocab_size,
+            embed_dim=t["embed_dim"],
+            word_embed_dim=m["word_embed_dim"],
+            hidden_dim=m["text_hidden_dim"],
+            num_layers=m.get("text_num_layers", 2),
+            pad_id=tokenizer.pad_id,
+            dropout=0.0,
+        ).to(device)
+        decoder.load_state_dict(ckpt["decoder_state"])
+        decoder.eval()
 
     vae = FullResAdditiveConvVAE(
         image_height=d["image_height"],
@@ -101,7 +104,13 @@ def caption_image(
     out = vae.predict(x_img, sample=False)
     e_hat_unit = out["e_bert_hat_unit"][0]  # [5, 768]
 
-    if beam_size > 1 and use_rerank:
+    if decoder is None:
+        # Zero-training Nearest-Neighbor Retrieval Bank!
+        query = e_hat_unit.detach().cpu().float()  # [5, 768]
+        sims = query @ bank_embs.T                 # [5, M]
+        best_indices = sims.argmax(dim=-1).tolist()
+        predicted_captions = [bank_caps[i] for i in best_indices]
+    elif beam_size > 1 and use_rerank:
         cands = decoder.generate_beam_with_candidates(
             e_hat_unit, bos_id=tokenizer.bos_id, eos_id=tokenizer.eos_id,
             max_len=tokenizer.max_len, beam_size=beam_size, length_penalty=lp, top_n=top_n,
